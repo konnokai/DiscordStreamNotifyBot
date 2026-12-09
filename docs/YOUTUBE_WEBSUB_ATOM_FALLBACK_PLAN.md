@@ -713,3 +713,9 @@ git diff --check                                     # 無輸出（僅既有 LF/
 - reminder 的延後重試在稍後發布失敗時不會再重排（N3）：同上，只有 Redis 發布失敗才會發生。
 - 跨程序送出鎖的 TTL 是兩分鐘，前置 Redis 作業超過 20 秒時可能與 HTTP 重疊（N6）：需要 Redis 回應極慢才會發生，且 pending CAS 仍保證狀態一致。
 - Backend 標記狀態時用的是 transaction 外讀到的 pending TTL，可能把 Bot 剛延長的值縮回（N8）：兩邊的 pending TTL 上限都是 10 天，差異只有毫秒級。
+
+## 19. Hub 訂閱健康檢查（2026-12-09 新增）
+
+Scraper 每天 06:00 逐頻道查詢 Google Hub 的 subscription-details，檢查訂閱是否真的有在送件（見 `docs/YOUTUBE_WEBSUB_HEALTH_CHECK_PLAN.md`）。Hub 回報送件異常（`DeliveryFailing`、`NotVerified`、`HubError`、`MissingSecret`）的頻道會寫入 Redis 集合 `youtube:websub:delivery-unhealthy`（DB 0，TTL 26 小時），`ListAtomChannelIdsAsync` 把集合內的頻道與原本「訂閱過期未確認」的條件取聯集，一併由 Atom fallback 補抓。
+
+這補上了 §5.2 的已知限制的一部分：Hub 訂閱看似被續訂確認、卻靜默停止送件的頻道，現在至少每天會被發現並進入補抓名單，不必等到訂閱過期。代價是異常期間這些頻道每 15 分鐘會多抓一次 feed（feed 不支援條件式 GET，整份下載），頻道數量級在數百個時是可接受的補漏成本。

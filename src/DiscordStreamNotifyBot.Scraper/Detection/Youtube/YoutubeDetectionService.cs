@@ -48,12 +48,13 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
         public YoutubeDetectionService(IHttpClientFactory httpClientFactory, BotConfig botConfig, MainDbService dbService,
             Shared.YoutubeApiService apiService, SharedService.Youtube.YoutubeWebSubService webSubService,
-            SharedService.Youtube.YoutubeAtomValidatorStore atomValidators)
+            SharedService.Youtube.YoutubeAtomValidatorStore atomValidators, ScraperMetrics metrics)
         {
             _httpClientFactory = httpClientFactory;
             _dbService = dbService;
             _botConfig = botConfig;
             _apiService = apiService;
+            _metrics = metrics;
             _webSubService = webSubService;
             _atomFallback = new YoutubeAtomFallback(httpClientFactory, atomValidators, ListAtomChannelIdsAsync, ProcessAtomVideoIdsAsync);
 
@@ -421,6 +422,20 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 await SubscribePubSubAsync(force: true, source: "強制重新註冊");
             });
 
+            Bot.RedisSub.Subscribe(new RedisChannel(RedisChannels.Youtube.ControlCheckWebSubHealth, RedisChannel.PatternMode.Literal), async (channel, _) =>
+            {
+                // 與 youtube.pubsub.NeedRegister 相同：async void callback 整段包在例外邊界內。
+                try
+                {
+                    Log.Info("[控制] 收到手動觸發 WebSub 健康檢查要求");
+                    await CheckWebSubHealthAsync("手動觸發").ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex.Demystify(), "WebSub 健康檢查手動觸發失敗");
+                }
+            });
+
             Bot.RedisSub.Subscribe(new RedisChannel("youtube.control.addVideo", RedisChannel.PatternMode.Literal), async (channel, videoId) =>
             {
                 try
@@ -472,6 +487,12 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             var now = DateTime.Now;
             var dueTime = now.Date.AddDays(1) - now;
             PeriodicRunner.RunAsync("YT-channelTitleCheck", dueTime, TimeSpan.FromDays(1), CheckAndUpdateYoutubeChannelTitlesAsync, token);
+
+            // 每日 06:00 WebSub 健康檢查：時間點避開午夜的頻道名稱檢查，登入後一個半小時內有異常當天就能發現。
+            var healthDueTime = now.Date.AddHours(6) > now
+                ? now.Date.AddHours(6) - now
+                : now.Date.AddHours(6).AddDays(1) - now;
+            PeriodicRunner.RunAsync("YT-websubHealth", healthDueTime, TimeSpan.FromDays(1), () => CheckWebSubHealthAsync("每日排程"), token);
         }
 
         #region 匯流排發布 helper

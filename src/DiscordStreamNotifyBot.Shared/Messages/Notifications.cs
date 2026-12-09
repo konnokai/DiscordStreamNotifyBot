@@ -35,6 +35,13 @@ namespace DiscordStreamNotifyBot.Shared.Messages
         /// Scraper 收到錄影工具的 <c>youtube.ytdlp.error</c> 後轉發，Notifier 只在 shard 0 私訊 Bot 擁有者。
         /// </summary>
         public const string YoutubeYtDlpError = "youtube_ytdlp_error";
+
+        /// <summary>
+        /// YouTube WebSub 訂閱健康檢查結果：payload 為 <see cref="YoutubeWebSubHealthNotification"/>。
+        /// Scraper 每日檢查 Hub 訂閱狀態後發布，Notifier 只在 shard 0 私訊 Bot 擁有者。
+        /// payload 的複查連結含 HMAC secret，只能出現在 owner 私訊，不得寫入 log。
+        /// </summary>
+        public const string YoutubeWebSubHealth = "youtube_websub_health";
     }
 
     /// <summary>
@@ -257,5 +264,62 @@ namespace DiscordStreamNotifyBot.Shared.Messages
 
         /// <summary>yt-dlp 的原始錯誤行，最多 500 字。</summary>
         public string ErrorMessage { get; set; }
+    }
+
+    /// <summary>
+    /// 跨層：Scraper 健康檢查後彙整的結果，由 Notifier shard 0 私訊 Bot 擁有者。
+    /// 有異常、解析失敗、抓取失敗、提前停止或手動觸發時才發布；每日排程全部正常的一輪不送這則訊息。
+    /// </summary>
+    public class YoutubeWebSubHealthNotification
+    {
+        /// <summary>本輪檢查開始時間（UTC）。</summary>
+        public DateTime CheckedAtUtc { get; set; }
+
+        /// <summary>觸發來源："每日排程" 或 "手動觸發"。</summary>
+        public string Source { get; set; }
+
+        /// <summary>本輪實際檢查的頻道數（提前停止時為已檢查數，未滿總數）。</summary>
+        public int TotalChecked { get; set; }
+
+        /// <summary>Hub 頁面解析失敗的頻道數；代表頁面格式可能已變，須修解析器，不是頻道異常。</summary>
+        public int ParseFailedCount { get; set; }
+
+        /// <summary>網路錯誤或其他非 200／400／404／429／503 回應的頻道數。</summary>
+        public int FetchFailedCount { get; set; }
+
+        /// <summary>本輪是否完整跑完；Hub 回 429／503、逾時連續失敗或程序關閉時為 false，通知中要註明停止原因。</summary>
+        public bool IsCompleted { get; set; } = true;
+
+        /// <summary>提前停止的原因（例：<c>Hub 回 HTTP 429</c>、<c>程序關閉</c>、<c>連續 10 次抓取失敗</c>）；完整跑完時為 null。</summary>
+        public string StopReason { get; set; }
+
+        public List<YoutubeWebSubHealthEntry> Entries { get; set; } = new();
+    }
+
+    /// <summary>
+    /// 健康檢查的單一異常頻道。<see cref="CheckUrl"/> 含 HMAC secret，只能出現在 owner 私訊，絕對不可寫入 log。
+    /// </summary>
+    public class YoutubeWebSubHealthEntry
+    {
+        public string ChannelId { get; set; }
+        public string ChannelTitle { get; set; }
+
+        /// <summary>異常代碼：SharedService.Youtube.YoutubeWebSubHealthCode 的名稱。</summary>
+        public string Code { get; set; }
+
+        /// <summary>判定原因的繁體中文文字。</summary>
+        public string Reason { get; set; }
+
+        /// <summary>Hub 頁面上的 State；查詢本身失敗或無 secret 時為 null。</summary>
+        public string State { get; set; }
+
+        /// <summary>最後一次送件錯誤，格式為「時間 UTC (原因)」；沒有紀錄時為 null。</summary>
+        public string LastDeliveryError { get; set; }
+
+        /// <summary>最後一次成功送達時間（UTC）；無紀錄時為 null。</summary>
+        public DateTime? ContentDeliveredUtc { get; set; }
+
+        /// <summary>subscription-details 複查連結（含 HMAC secret）；無 secret 時為 null。</summary>
+        public string CheckUrl { get; set; }
     }
 }

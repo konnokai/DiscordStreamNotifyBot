@@ -174,6 +174,12 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
             }
         }
 
+        /// <summary>
+        /// 讀取既有 HMAC secret（不存在時回 null，不建立）。供健康檢查組 subscription-details 複查網址用；
+        /// secret 只能進複查連結，絕對不可寫入 log。
+        /// </summary>
+        public Task<string> GetSecretAsync(string channelId) => _state.GetSecretAsync(channelId);
+
         /// <summary>以 Bot 慣例建立服務：WebSub 共享狀態固定使用 <see cref="RedisChannels.YoutubeWebSub.DatabaseNumber"/>。</summary>
         public static YoutubeWebSubService Create(BotConfig botConfig, IHttpClientFactory httpClientFactory, IConnectionMultiplexer connection)
         {

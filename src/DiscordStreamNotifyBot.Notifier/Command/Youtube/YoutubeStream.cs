@@ -234,6 +234,26 @@ namespace DiscordStreamNotifyBot.Command.Youtube
         }
 
         [RequireContext(ContextType.DM)]
+        [Command("CheckWebSubHealth")]
+        [Summary("立即檢查全部 YouTube 頻道的 WebSub 訂閱健康狀態（由 Scraper 執行，結果私訊擁有者）")]
+        [RequireOwner]
+        public async Task CheckWebSubHealth()
+        {
+            await Context.Channel.TriggerTypingAsync();
+
+            var subscriberCount = await Bot.RedisSub.PublishAsync(
+                new RedisChannel(Shared.RedisChannels.Youtube.ControlCheckWebSubHealth, RedisChannel.PatternMode.Literal),
+                "manual");
+            if (subscriberCount == 0)
+            {
+                await Context.Channel.SendErrorAsync("Scraper 沒有訂閱控制頻道（可能未啟動或未更新）");
+                return;
+            }
+
+            await Context.Channel.SendConfirmAsync("已觸發 WebSub 健康檢查，執行期間約需數十分鐘（已有一輪在執行時會略過），完成後會私訊結果");
+        }
+
+        [RequireContext(ContextType.DM)]
         [Command("GetNotionGuild")]
         [Summary("取得已設定通知的伺服器")]
         [Alias("gng")]

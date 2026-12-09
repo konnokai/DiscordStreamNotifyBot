@@ -219,6 +219,12 @@ namespace DiscordStreamNotifyBot
                     await _youtubeStreamService.DispatchYtDlpErrorFromBusAsync(ytDlpErrorDto);
                     return true;
 
+                case NotifyType.YoutubeWebSubHealth:
+                    var webSubHealthDto = JsonConvert.DeserializeObject<YoutubeWebSubHealthNotification>(json);
+                    if (webSubHealthDto == null) return false;
+                    await _youtubeStreamService.DispatchWebSubHealthFromBusAsync(webSubHealthDto);
+                    return true;
+
                 default:
                     Log.Warn($"[NotificationBus] 尚未處理的通知類型：{type}，暫時 ACK 後略過。");
                     return false;

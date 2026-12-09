@@ -12,6 +12,8 @@ using Google.Apis.YouTube.v3;
 using HtmlAgilityPack;
 using Newtonsoft.Json.Linq;
 using Polly;
+using System.Globalization;
+using System.Text;
 using TableVideo = DiscordStreamNotifyBot.DataBase.Table.Video;
 using YTApiVideo = Google.Apis.YouTube.v3.Data.Video;
 
@@ -554,6 +556,149 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
             {
                 Log.Warn($"yt-dlp 格式錯誤私訊無法送達 Bot 擁有者: {dto.VideoId}");
             }
+        }
+
+        /// <summary>
+        /// WebSub 健康檢查結果：只在 shard 0 私訊 Bot 擁有者，營運訊息固定繁體中文、不走 localization。
+        /// 複查連結與附件含 HMAC secret，這是 Hub 規定的，只能出現在這則私訊裡，不得寫入 log。
+        /// Discord 還沒 ready 時丟例外讓匯流排重試；擁有者關閉私訊則記 Warn 後放行。
+        /// </summary>
+        internal async Task DispatchWebSubHealthFromBusAsync(YoutubeWebSubHealthNotification dto)
+        {
+            if (Bot.ShardId != 0)
+                return;
+
+            if (!Bot.IsConnect || Bot.ApplicatonOwner == null)
+                throw new InvalidOperationException("Discord 尚未就緒，保留 WebSub 健康檢查私訊等待重試。");
+
+            var entries = dto.Entries ?? new List<YoutubeWebSubHealthEntry>();
+            bool isAllHealthy = entries.Count == 0 && dto.ParseFailedCount == 0 && dto.FetchFailedCount == 0 && dto.IsCompleted;
+
+            string description = TruncateToLength(
+                $"檢查時間：{FormatHealthCheckTime(dto.CheckedAtUtc)} UTC\n"
+                + (string.IsNullOrWhiteSpace(dto.Source) ? "" : $"來源：{dto.Source}\n")
+                + $"檢查數：{dto.TotalChecked}\n異常頻道：{entries.Count}\n解析失敗：{dto.ParseFailedCount}"
+                + (dto.FetchFailedCount > 0 ? $"\n抓取失敗：{dto.FetchFailedCount}" : "")
+                + (dto.IsCompleted ? "" : $"\n本輪提前停止：{(string.IsNullOrWhiteSpace(dto.StopReason) ? "未完整跑完" : dto.StopReason)}"),
+                4096);
+            string title = isAllHealthy
+                ? "YouTube WebSub 健康檢查：全部正常"
+                : TruncateToLength($"YouTube WebSub 健康檢查：{entries.Count} 個頻道異常", 256);
+
+            var embedBuilder = new EmbedBuilder();
+            if (isAllHealthy)
+                embedBuilder.WithOkColor();
+            else
+                embedBuilder.WithErrorColor();
+            embedBuilder.WithTitle(title).WithDescription(description);
+
+            // Discord 整個 embed 上限 6000；逐欄位扣額度並截短，確保異常再多也不會被 Discord 整則拒絕。
+            // 任何欄位被截短、被丟掉或因空間不夠拿掉複查連結時，改附完整 .md 檔，私訊裡不留殘缺網址。
+            bool needsAttachment = entries.Count > 10;
+            int budget = 6000 - title.Length - description.Length;
+            foreach (var entry in entries.Take(10))
+            {
+                string channelTitle = Format.Sanitize(string.IsNullOrWhiteSpace(entry.ChannelTitle) ? entry.ChannelId : entry.ChannelTitle);
+                string rawFieldName = $"{channelTitle} ({entry.ChannelId})";
+                if (rawFieldName.Length > 256)
+                    needsAttachment = true;
+                string fieldName = TruncateToLength(rawFieldName, 256);
+
+                string contentDelivered = entry.ContentDeliveredUtc is { } delivered
+                    ? $"{FormatHealthCheckTime(delivered)} UTC"
+                    : "無";
+
+                // Hub 回傳的 State 與錯誤原因含在 Reason／LastDeliveryError 裡，顯示前一律 Sanitize，避免跳脫格式或注入提及。
+                string head =
+                    $"{Format.Sanitize(entry.Reason ?? "")}\n"
+                    + $"最後送件錯誤：{(string.IsNullOrEmpty(entry.LastDeliveryError) ? "無" : Format.Sanitize(entry.LastDeliveryError))}\n"
+                    + $"最後成功送達：{contentDelivered}";
+                string urlLine = string.IsNullOrEmpty(entry.CheckUrl)
+                    ? "複查連結：無（Redis 無 HMAC secret）"
+                    : $"[複查]({entry.CheckUrl})";
+
+                int allowedValueLength = Math.Min(1024, budget - fieldName.Length);
+                if (allowedValueLength <= 0)
+                {
+                    needsAttachment = true;
+                    break;
+                }
+
+                string fieldValue;
+                if (head.Length + 1 + urlLine.Length <= allowedValueLength)
+                {
+                    fieldValue = head + "\n" + urlLine;
+                }
+                else
+                {
+                    // 空間不夠時整行拿掉複查連結，不要把網址截到一半；完整內容在附件裡。
+                    needsAttachment = true;
+                    fieldValue = TruncateToLength(head, allowedValueLength);
+                }
+
+                embedBuilder.AddField(fieldName, fieldValue, false);
+                budget -= fieldName.Length + fieldValue.Length;
+            }
+
+            var embed = embedBuilder.Build();
+
+            Log.New($"發送 WebSub 健康檢查私訊：異常 {entries.Count} 個（解析失敗 {dto.ParseFailedCount}）");
+
+            try
+            {
+                if (needsAttachment)
+                {
+                    string markdown = BuildWebSubHealthMarkdown(dto, entries);
+                    using var stream = new MemoryStream(Encoding.UTF8.GetBytes(markdown));
+                    string fileName = $"websub-health-{dto.CheckedAtUtc.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}.md";
+                    await Bot.ApplicatonOwner.SendFileAsync(stream, fileName, embed: embed).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Bot.ApplicatonOwner.SendMessageAsync(embed: embed).ConfigureAwait(false);
+                }
+            }
+            catch (Discord.Net.HttpException ex) when (ex.DiscordCode == DiscordErrorCode.CannotSendMessageToUser)
+            {
+                Log.Warn($"WebSub 健康檢查私訊無法送達 Bot 擁有者（異常 {entries.Count} 個）");
+            }
+        }
+
+        /// <summary>embed 欄位放不下或被截短時的完整清單附件；內容只准出現在 owner 私訊。</summary>
+        private static string BuildWebSubHealthMarkdown(YoutubeWebSubHealthNotification dto, List<YoutubeWebSubHealthEntry> entries)
+        {
+            var builder = new StringBuilder();
+            builder.AppendLine($"# YouTube WebSub 健康檢查 {FormatHealthCheckTime(dto.CheckedAtUtc)} UTC");
+            builder.AppendLine($"檢查數：{dto.TotalChecked}，異常：{entries.Count}，解析失敗：{dto.ParseFailedCount}，抓取失敗：{dto.FetchFailedCount}，完整：{dto.IsCompleted}"
+                + (string.IsNullOrWhiteSpace(dto.Source) ? "" : $"，來源：{dto.Source}")
+                + (string.IsNullOrWhiteSpace(dto.StopReason) ? "" : $"，停止原因：{dto.StopReason}"));
+            builder.AppendLine();
+
+            foreach (var entry in entries)
+            {
+                string channelTitle = Format.Sanitize(string.IsNullOrWhiteSpace(entry.ChannelTitle) ? entry.ChannelId : entry.ChannelTitle);
+                string contentDelivered = entry.ContentDeliveredUtc is { } delivered
+                    ? $"{FormatHealthCheckTime(delivered)} UTC"
+                    : "無";
+                builder.AppendLine(
+                    $"- {entry.ChannelId} | {channelTitle} | {entry.Code} | {Format.Sanitize(entry.Reason ?? "")}"
+                    + $" | 最後送件錯誤：{(string.IsNullOrEmpty(entry.LastDeliveryError) ? "無" : Format.Sanitize(entry.LastDeliveryError))}"
+                    + $" | 最後成功送達：{contentDelivered}"
+                    + $" | [YouTube](https://www.youtube.com/channel/{entry.ChannelId})"
+                    + (string.IsNullOrEmpty(entry.CheckUrl) ? " | 無複查連結" : $" | [複查]({entry.CheckUrl})"));
+            }
+
+            return builder.ToString();
+        }
+
+        private static string FormatHealthCheckTime(DateTime value)
+            => value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+        private static string TruncateToLength(string value, int maxLength)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length <= maxLength)
+                return value ?? "";
+            return maxLength <= 0 ? "" : value[..maxLength];
         }
 
         private YoutubeNotificationVariant BuildVariantForBus(YoutubeNotification dto, TableVideo video, string locale)

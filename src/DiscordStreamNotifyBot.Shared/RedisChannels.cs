@@ -47,6 +47,9 @@ namespace DiscordStreamNotifyBot.Shared
             /// </summary>
             public const string ControlSubscribePubSubDuePayload = "due";
 
+            /// <summary>owner 指令觸發 Scraper 立即跑一輪 WebSub 健康檢查（Bot 內部控制訊息）。</summary>
+            public const string ControlCheckWebSubHealth = "youtube.control.checkWebSubHealth";
+
             /// <summary>彩虹社成員頻道（<c>{affiliation}</c> 為所屬團體）。</summary>
             public const string NijisanjiLiverTemplate = "youtube.nijisanji.liver.{affiliation}";
         }
@@ -75,6 +78,13 @@ namespace DiscordStreamNotifyBot.Shared
             /// Scraper 續訂與 Notifier 取消訂閱可能同時發生，程序內 semaphore 擋不住。
             /// </summary>
             public static string InFlightKey(string channelId) => $"youtube:websub:inflight:{channelId}";
+
+            /// <summary>
+            /// Bot 專用的健康檢查異常頻道集合（Redis SET，DB 0），成員為 ChannelId。
+            /// Scraper 每輪檢查後覆寫（未完成時只追加），Atom fallback 把集合內的頻道一併補抓；26 小時 TTL 自動過期。
+            /// 不屬於 Backend 共用契約。
+            /// </summary>
+            public const string DeliveryUnhealthyKey = "youtube:websub:delivery-unhealthy";
 
             public static string AtomEtagKey(string channelId) => $"youtube:atom:etag:{channelId}";
 
