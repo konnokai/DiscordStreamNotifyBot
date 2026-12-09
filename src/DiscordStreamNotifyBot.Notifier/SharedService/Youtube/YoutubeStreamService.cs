@@ -140,6 +140,28 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
             }
         }
 
+        /// <summary>
+        /// owner 對單一頻道強制重新訂閱：可清除 denied 狀態，送出前確保 pending 為未確認狀態
+        /// （已確認或 denied 的換新，未確認的沿用）。不經過 Scraper 的批次控制訊息，其他頻道不受影響。
+        /// <para>
+        /// renewDue 必須為 true：既有 pending 已確認時才會 Replace；若沿用舊 pending，Backend 收到 challenge
+        /// 會走已確認分支而不更新 LastSubscribeTime，呼叫端先寫入的到期標記就無法被修正。
+        /// </para>
+        /// <para>不回傳例外：失敗只記錄並回傳對應結果，由呼叫端決定如何回報。</para>
+        /// </summary>
+        public async Task<SharedService.Youtube.YoutubeWebSubRequestResult> ForceResubscribeAsync(string channelId)
+        {
+            try
+            {
+                return await _webSubService.RequestAsync(channelId, subscribe: true, force: true, renewDue: true).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex.Demystify(), $"YouTube WebSub 強制重新訂閱失敗: {channelId}");
+                return SharedService.Youtube.YoutubeWebSubRequestResult.Transient(null, null, ex.GetType().Name);
+            }
+        }
+
         public void InvalidateNoticeCache() => _noticeCache.Invalidate();
 
         public async Task<AdminSettingsMutationResult> AddCrawlerAsync(
