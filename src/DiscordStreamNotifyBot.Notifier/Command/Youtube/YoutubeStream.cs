@@ -142,6 +142,7 @@ namespace DiscordStreamNotifyBot.Command.Youtube
         [Command("ForceReSubscribeSpider")]
         [Summary("強制重新註冊爬蟲（all、trigger 或 channelUrl）\n" +
             "all：清空全部爬蟲的最後註冊時間再重新註冊\n" +
+            "channelUrl：清空該頻道的最後註冊時間並直接對 Hub 重送，不影響其他頻道\n" +
             "trigger：不動最後註冊時間，立即照到期規則跑一輪續訂（等同提早跑一次排程）")]
         [Alias("frss")]
         [CommandExample("all", "trigger", "998rrr", "UCs5FNYPHeZz5f7N1BDExxfg")]
@@ -167,38 +168,69 @@ namespace DiscordStreamNotifyBot.Command.Youtube
             if (channelId == null)
                 return;
 
-            using var db = _dbService.GetDbContext();
+            bool all = channelId == "all";
+            string targetId = null;
 
-            if (channelId == "all")
+            using (var db = _dbService.GetDbContext())
             {
-                // 取消時必須直接結束，否則下面仍會送出控制訊息，照樣觸發一輪強制重新註冊。
-                if (!await PromptUserConfirmAsync(new EmbedBuilder().WithOkColor().WithDescription("要重新註冊所有爬蟲嗎？")))
-                    return;
+                if (all)
+                {
+                    // 取消時必須直接結束，否則下面仍會送出控制訊息，照樣觸發一輪強制重新註冊。
+                    if (!await PromptUserConfirmAsync(new EmbedBuilder().WithOkColor().WithDescription("要重新註冊所有爬蟲嗎？")))
+                        return;
 
-                foreach (var item in db.YoutubeChannelSpider)
-                {
-                    item.LastSubscribeTime = DateTime.MinValue;
-                }
-            }
-            else
-            {
-                var youtubeChannelSpider = await db.YoutubeChannelSpider.FirstOrDefaultAsync((x) => x.ChannelId == channelId);
-                if (youtubeChannelSpider == null)
-                {
-                    await Context.Channel.SendErrorAsync($"資料庫中找不到 {channelId} 的爬蟲");
-                    return;
+                    foreach (var item in db.YoutubeChannelSpider)
+                    {
+                        item.LastSubscribeTime = DateTime.MinValue;
+                    }
                 }
                 else
                 {
+                    var youtubeChannelSpider = await db.YoutubeChannelSpider.FirstOrDefaultAsync((x) => x.ChannelId == channelId);
+                    if (youtubeChannelSpider == null)
+                    {
+                        await Context.Channel.SendErrorAsync($"資料庫中找不到 {channelId} 的爬蟲");
+                        return;
+                    }
+
                     youtubeChannelSpider.LastSubscribeTime = DateTime.MinValue;
+                    // YouTube channel ID 分大小寫；DB 比對可能不分大小寫，一律用資料庫的值當 key。
+                    targetId = youtubeChannelSpider.ChannelId;
                 }
+
+                await db.SaveChangesAsync();
             }
 
-            await db.SaveChangesAsync();
+            if (all)
+            {
+                await Context.Channel.SendConfirmAsync("已更新設定，等待爬蟲重新註冊…");
+                // 批次重送留在 Scraper：單輪 gate、暫時失敗停止整輪與 Retry-After 都只在那邊。
+                await Bot.RedisSub.PublishAsync(new RedisChannel(Shared.RedisChannels.Youtube.ControlSubscribePubSub, RedisChannel.PatternMode.Literal), "");
+                return;
+            }
 
-            await Context.Channel.SendConfirmAsync("已更新設定，等待爬蟲重新註冊…");
-            // PubSub 重新註冊由 Scraper 偵測器負責；發送控制訊息觸發
-            await Bot.RedisSub.PublishAsync(new RedisChannel(Shared.RedisChannels.Youtube.ControlSubscribePubSub, RedisChannel.PatternMode.Literal), "");
+            // 單一頻道直接對 Hub 重送，不走批次控制訊息。先寫 DB 再送：challenge 很快回來時，
+            // Backend 寫入的 LastSubscribeTime 才不會被這裡蓋掉。
+            var result = await _service.ForceResubscribeAsync(targetId);
+            switch (result.Outcome)
+            {
+                case SharedService.Youtube.YoutubeWebSubRequestOutcome.Accepted:
+                    await Context.Channel.SendConfirmAsync($"已送出 {targetId} 的重新註冊要求（HTTP {(int?)result.StatusCode}），等待 challenge 確認");
+                    break;
+                case SharedService.Youtube.YoutubeWebSubRequestOutcome.TransientFailure:
+                    string status = result.StatusCode is { } code ? $"HTTP {(int)code}" : "未送出";
+                    string retryHint = result.RetryAfter is { } retryAfter
+                        ? $"，<t:{DateTimeOffset.UtcNow.Add(retryAfter).ToUnixTimeSeconds()}:T> 後再試"
+                        : "";
+                    await Context.Channel.SendErrorAsync($"暫時失敗（{status}）：{result.DiagnosticSummary}{retryHint}。已標記到期，定期續訂會重試；若此頻道先前被 Hub 拒絕，需再執行一次 frss");
+                    break;
+                case SharedService.Youtube.YoutubeWebSubRequestOutcome.PermanentFailure:
+                    await Context.Channel.SendErrorAsync($"重新註冊被 Hub 拒絕（HTTP {(int?)result.StatusCode}）：{result.DiagnosticSummary}");
+                    break;
+                default:
+                    await Context.Channel.SendErrorAsync($"未預期的重新註冊結果：{result.Outcome}");
+                    break;
+            }
         }
 
         [RequireContext(ContextType.DM)]

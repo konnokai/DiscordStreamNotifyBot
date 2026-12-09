@@ -294,7 +294,7 @@ namespace DiscordStreamNotifyBot.Command.Youtube
 
                     await Context.Channel.SendConfirmAsync($"已移除 `{channel.ChannelTitle}` 的爬蟲").ConfigureAwait(false);
 
-                    await _service.PostSubscribeRequestAsync(channelId, false);
+                    await _service.PostSubscribeRequestAsync(channel.ChannelId, false);
                 }
                 else
                 {
