@@ -1219,6 +1219,101 @@
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 136 },
+      "id": 110,
+      "panels": [],
+      "title": "YouTube WebSub 健康檢查",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "最近一輪完整檢查的異常頻道數（依異常代碼）；某一輪提前停止時保留上一輪的值。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "min": 0,
+          "noValue": "0",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 137 },
+      "id": 55,
+      "options": { "displayMode": "gradient", "minVizHeight": 10, "minVizWidth": 0, "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true, "valueMode": "color" },
+      "targets": [
+        { "editorMode": "code", "expr": "sum by (code) (discord_stream_notify_youtube_websub_health_unhealthy_channels{job=~\"$scraper_job\", instance=~\"$scraper_instance\"})", "instant": true, "legendFormat": "{{code}}", "range": false, "refId": "A" }
+      ],
+      "title": "WebSub 異常頻道數",
+      "type": "bargauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "最近一輪健康檢查開始時間距今；排程每天 06:00 執行，超過 26 小時代表漏跑。Scraper 重啟後到第一輪執行前顯示尚未執行。",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "尚未執行",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 93600 }] },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 6, "x": 8, "y": 137 },
+      "id": 56,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto", "wideLayout": true },
+      "targets": [
+        { "editorMode": "code", "expr": "time() - (max(discord_stream_notify_youtube_websub_health_last_run_timestamp_seconds{job=~\"$scraper_job\", instance=~\"$scraper_instance\"}) > 0)", "instant": true, "legendFormat": "距今", "range": false, "refId": "A" }
+      ],
+      "title": "WebSub 健康檢查最近執行距今",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "最近一輪是否完整跑完；Hub 回 429／503、連續抓取失敗或程序關閉時為未完成。",
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "red", "text": "未完成" }, "1": { "color": "green", "text": "完整" } }, "type": "value" }
+          ],
+          "noValue": "尚未執行",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 4, "x": 14, "y": 137 },
+      "id": 57,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "value", "wideLayout": true },
+      "targets": [
+        { "editorMode": "code", "expr": "max(discord_stream_notify_youtube_websub_health_last_run_completed{job=~\"$scraper_job\", instance=~\"$scraper_instance\"}) and on () (max(discord_stream_notify_youtube_websub_health_last_run_timestamp_seconds{job=~\"$scraper_job\", instance=~\"$scraper_instance\"}) > 0)", "instant": true, "legendFormat": "最近一輪", "range": false, "refId": "A" }
+      ],
+      "title": "WebSub 健康檢查完整度",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "最近一輪解析失敗與抓取失敗的頻道數；解析失敗大於 0 代表 Hub 頁面格式可能已變。",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 137 },
+      "id": 58,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "value_and_name", "wideLayout": true },
+      "targets": [
+        { "editorMode": "code", "expr": "max(discord_stream_notify_youtube_websub_health_parse_failures{job=~\"$scraper_job\", instance=~\"$scraper_instance\"})", "instant": true, "legendFormat": "解析失敗", "range": false, "refId": "A" },
+        { "editorMode": "code", "expr": "max(discord_stream_notify_youtube_websub_health_fetch_failures{job=~\"$scraper_job\", instance=~\"$scraper_instance\"})", "instant": true, "legendFormat": "抓取失敗", "range": false, "refId": "B" }
+      ],
+      "title": "WebSub 解析／抓取失敗",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 145 },
       "id": 105,
       "panels": [],
       "title": "程序資源",
@@ -1235,7 +1330,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 137 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 146 },
       "id": 27,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -1258,7 +1353,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 137 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 146 },
       "id": 28,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -1285,6 +1380,7 @@
     "youtube-membership",
     "twitch-subscription",
     "chzzk",
+    "youtube-websub",
     "notifications"
   ],
   "templating": {
