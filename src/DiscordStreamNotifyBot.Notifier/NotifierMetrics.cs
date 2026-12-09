@@ -489,6 +489,7 @@ namespace DiscordStreamNotifyBot
             NotifyType.YoutubeMemberVideoLog => "youtube_member_video_log",
             NotifyType.YoutubeArchiveOwner => "youtube_archive_owner",
             NotifyType.YoutubeYtDlpError => "youtube_ytdlp_error",
+            NotifyType.YoutubeWebSubHealth => "youtube_websub_health",
             _ => "unknown"
         };
     }

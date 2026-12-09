@@ -8,6 +8,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
     /// <summary>
     /// YouTube 偵測服務的 Atom fallback 部分（計畫 §9）：條件式抓取 canonical Atom feed，把未知 video ID
     /// 交給既有 claim／<c>videos.list</c>／<c>AddOtherDataAsync</c> 流程，不建立第二套分類或通知邏輯。
+    /// 候選頻道有兩個來源：訂閱過期未確認者，以及 WebSub 健康檢查回報送件異常者（見 <see cref="ListAtomChannelIdsAsync"/>）。
     /// </summary>
     public partial class YoutubeDetectionService
     {
@@ -26,21 +27,36 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         private Task AtomFallbackAsync() => _atomFallback.RunAsync(GracefulShutdown.Token);
 
         /// <summary>
-        /// Atom fallback 的候選頻道：WebSub 訂閱超過 <see cref="AtomFallbackAfter"/> 沒被 challenge 確認過的頻道
-        /// （`LastSubscribeTime` 過舊或從未成功，後者為 <see cref="DateTime.MinValue"/>），同一 channel 只抓一次。
-        /// 已確認的頻道不輪詢；否則會對全體頻道做無條件下載，而 feed 端點不支援條件式 GET。
+        /// Atom fallback 的候選頻道，兩個來源取聯集後去重：WebSub 訂閱超過 <see cref="AtomFallbackAfter"/> 沒被 challenge
+        /// 確認過的頻道（`LastSubscribeTime` 過舊或從未成功，後者為 <see cref="DateTime.MinValue"/>），以及健康檢查回報
+        /// 送件異常的頻道集合（Hub 端訂閱看似正常、但送件一直失敗，這類頻道只看訂閱時間永遠不會進名單）。
+        /// 同一 channel 只抓一次；異常集合讀不到時只用前者，不因 Redis 故障整輪停擺。
         /// </summary>
         private async Task<IReadOnlyList<string>> ListAtomChannelIdsAsync(CancellationToken cancellationToken)
         {
             DateTime staleBefore = DateTime.Now.Subtract(AtomFallbackAfter);
             using var db = _dbService.GetDbContext();
-            return await db.YoutubeChannelSpider
+            List<string> channelIds = await db.YoutubeChannelSpider
                 .AsNoTracking()
                 .Where((x) => x.LastSubscribeTime < staleBefore)
                 .Select(static x => x.ChannelId)
                 .Distinct()
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+
+            try
+            {
+                var unhealthy = await Bot.RedisDb
+                    .SetMembersAsync(RedisChannels.YoutubeWebSub.DeliveryUnhealthyKey)
+                    .ConfigureAwait(false);
+                channelIds.AddRange(unhealthy.Select(static x => x.ToString()).Where(static x => !string.IsNullOrEmpty(x)));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex.Demystify(), "讀取 WebSub 異常頻道集合失敗，Atom fallback 只用訂閱過期名單");
+            }
+
+            return channelIds.Distinct(StringComparer.Ordinal).ToList();
         }
 
         /// <summary>

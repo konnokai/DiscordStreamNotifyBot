@@ -1,3 +1,4 @@
+using DiscordStreamNotifyBot.SharedService.Youtube;
 using Prometheus;
 
 namespace DiscordStreamNotifyBot.Scraper
@@ -109,6 +110,17 @@ namespace DiscordStreamNotifyBot.Scraper
             new CounterConfiguration { LabelNames = ["result"] });
         private readonly Gauge _chzzkSpiders = Metrics.CreateGauge(
             Prefix + "chzzk_spiders", "目前的 CHZZK spider 數。");
+        private readonly Gauge _youtubeWebSubHealthUnhealthy = Metrics.CreateGauge(
+            Prefix + "youtube_websub_health_unhealthy_channels", "YouTube WebSub 健康檢查最近一輪的異常頻道數（依異常代碼）。",
+            new GaugeConfiguration { LabelNames = ["code"] });
+        private readonly Gauge _youtubeWebSubHealthParseFailures = Metrics.CreateGauge(
+            Prefix + "youtube_websub_health_parse_failures", "YouTube WebSub 健康檢查最近一輪的 subscription-details 頁面解析失敗數。");
+        private readonly Gauge _youtubeWebSubHealthFetchFailures = Metrics.CreateGauge(
+            Prefix + "youtube_websub_health_fetch_failures", "YouTube WebSub 健康檢查最近一輪的抓取失敗頻道數。");
+        private readonly Gauge _youtubeWebSubHealthLastRunCompleted = Metrics.CreateGauge(
+            Prefix + "youtube_websub_health_last_run_completed", "YouTube WebSub 健康檢查最近一輪是否完整跑完（1=完整，0=提前停止）。");
+        private readonly Gauge _youtubeWebSubHealthLastRunTimestampSeconds = Metrics.CreateGauge(
+            Prefix + "youtube_websub_health_last_run_timestamp_seconds", "YouTube WebSub 健康檢查最近一輪的開始時間（Unix timestamp 秒）。");
 
         public void SetSpiderCount(TwitchSpiderMetricMode mode, int count)
         {
@@ -174,7 +186,42 @@ namespace DiscordStreamNotifyBot.Scraper
             _chzzkSpiders.Set(NonNegative(count));
         }
 
+        /// <summary>
+        /// 設定最近一輪 WebSub 健康檢查的結果。完整跑完時每次都把每個代碼設一次（沒有就設 0），
+        /// 否則某個代碼的舊數字在下一輪沒有同代碼異常時會一直留著；提前停止的一輪只查到部分頻道，
+        /// 各代碼數字不具代表性，保留上一輪的值，避免 Grafana 上誤判成異常消失。
+        /// </summary>
+        public void SetYoutubeWebSubHealthCounts(
+            IReadOnlyDictionary<YoutubeWebSubHealthCode, int> unhealthyByCode, int parseFailedCount,
+            int fetchFailedCount, bool isCompleted, DateTime checkedAtUtc)
+        {
+            if (isCompleted)
+            {
+                foreach (YoutubeWebSubHealthCode code in Enum.GetValues<YoutubeWebSubHealthCode>())
+                {
+                    int count = unhealthyByCode != null && unhealthyByCode.TryGetValue(code, out int value) ? value : 0;
+                    _youtubeWebSubHealthUnhealthy.WithLabels(ToLabel(code)).Set(NonNegative(count));
+                }
+            }
+
+            _youtubeWebSubHealthParseFailures.Set(NonNegative(parseFailedCount));
+            _youtubeWebSubHealthFetchFailures.Set(NonNegative(fetchFailedCount));
+            _youtubeWebSubHealthLastRunCompleted.Set(isCompleted ? 1 : 0);
+            _youtubeWebSubHealthLastRunTimestampSeconds.Set(
+                new DateTimeOffset(DateTime.SpecifyKind(checkedAtUtc, DateTimeKind.Utc), TimeSpan.Zero).ToUnixTimeSeconds());
+        }
+
         private static double NonNegative(double value) => Math.Max(0, value);
+
+        private static string ToLabel(YoutubeWebSubHealthCode code) => code switch
+        {
+            YoutubeWebSubHealthCode.NotVerified => "not_verified",
+            YoutubeWebSubHealthCode.DeliveryFailing => "delivery_failing",
+            YoutubeWebSubHealthCode.ExpiringSoon => "expiring_soon",
+            YoutubeWebSubHealthCode.HubError => "hub_error",
+            YoutubeWebSubHealthCode.MissingSecret => "missing_secret",
+            _ => throw new ArgumentOutOfRangeException(nameof(code), code, null)
+        };
 
         private static string ToLabel(TwitchSpiderMetricMode mode) => mode switch
         {

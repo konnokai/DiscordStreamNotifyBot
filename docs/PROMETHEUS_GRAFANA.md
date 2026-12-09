@@ -94,6 +94,11 @@ Coordinator 監控迴圈查詢 Redis 後更新快照；查詢失敗時保留上�
 | `discord_stream_notify_twitch_spider_cleanup_pending` | 等待授權或 guild 資格確認的 cleanup 數 |
 | `discord_stream_notify_twitch_eventsub_cleanup_deferred{reason}` | 因直播中或外部狀態不可確認而延後的 EventSub cleanup 數 |
 | `discord_stream_notify_twitch_oauth_bypass_additions_total` | 使用 OAuth 豁免新增 spider 次數 |
+| `discord_stream_notify_youtube_websub_health_unhealthy_channels{code}` | WebSub 健康檢查最近一輪異常頻道數；`code` 為 `not_verified`、`delivery_failing`、`expiring_soon`、`hub_error`、`missing_secret` |
+| `discord_stream_notify_youtube_websub_health_parse_failures` | WebSub 健康檢查最近一輪 subscription-details 頁面解析失敗數（>0 代表 Hub 頁面格式可能已變） |
+| `discord_stream_notify_youtube_websub_health_fetch_failures` | WebSub 健康檢查最近一輪抓取失敗頻道數（網路錯誤、逾時、非 200／400／404／429／503 回應） |
+| `discord_stream_notify_youtube_websub_health_last_run_completed` | WebSub 健康檢查最近一輪是否完整跑完（1=完整，0=提前停止）；未完整時 `youtube_websub_health_unhealthy_channels` 保留上一輪的值 |
+| `discord_stream_notify_youtube_websub_health_last_run_timestamp_seconds` | WebSub 健康檢查最近一輪開始時間（Unix timestamp 秒） |
 
 Scraper label 只接受固定 enum 映射，不包含 Twitch user ID、Discord user ID、Guild ID、broadcaster ID 或 subscription ID。未知 EventSub status 應聚合到 `status="unknown"`，不可直接把外部任意字串當 label。
 

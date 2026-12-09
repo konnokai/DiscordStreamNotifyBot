@@ -65,6 +65,9 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
         /// <summary>Hub 表單實際使用的訂閱 endpoint（root URL 是 publisher discovery／publish 用）。</summary>
         public const string HubSubscribeEndpoint = "https://pubsubhubbub.appspot.com/subscribe";
 
+        /// <summary>Hub 訂閱狀態除錯頁 endpoint；健康檢查用，<c>hub.secret</c> 必填，帶錯回 HTTP 400。</summary>
+        public const string SubscriptionDetailsEndpoint = "https://pubsubhubbub.appspot.com/subscription-details";
+
         /// <summary>Backend 的 challenge／通知 callback 路徑。</summary>
         public const string CallbackPath = "NotificationCallback";
 
@@ -119,6 +122,20 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
 
             string host = apiServerDomain.Trim().TrimEnd('/');
             return $"https://{host}/{CallbackPath}?channelId={Uri.EscapeDataString(channelId)}&token={Uri.EscapeDataString(callbackToken)}";
+        }
+
+        /// <summary>組出 subscription-details 查詢網址；三個參數都必須 URL-encode，secret 錯一個字元 Hub 就回 400。</summary>
+        public static string SubscriptionDetailsUrl(string callbackUrl, string topic, string secret)
+        {
+            if (string.IsNullOrWhiteSpace(callbackUrl))
+                throw new ArgumentException("callback URL 不得為空", nameof(callbackUrl));
+            if (string.IsNullOrWhiteSpace(topic))
+                throw new ArgumentException("topic 不得為空", nameof(topic));
+            if (string.IsNullOrWhiteSpace(secret))
+                throw new ArgumentException("HMAC secret 不得為空", nameof(secret));
+
+            return $"{SubscriptionDetailsEndpoint}?hub.callback={Uri.EscapeDataString(callbackUrl)}"
+                + $"&hub.topic={Uri.EscapeDataString(topic)}&hub.secret={Uri.EscapeDataString(secret)}";
         }
 
         public static bool IsValidChannelId(string channelId)

@@ -1,5 +1,6 @@
 using DiscordStreamNotifyBot.Shared.Messages;
 using Newtonsoft.Json.Linq;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -41,6 +42,8 @@ namespace DiscordStreamNotifyBot
                     NotifyType.YoutubeMemberVideoLog => $"notified:{shardId}:ytmv:{jo.Value<string>("CheckChannelId")}:{StableHash(json)}",
                     NotifyType.YoutubeArchiveOwner => $"notified:{shardId}:ytarchive:{jo.Value<string>("VideoId")}:{jo.Value<int?>("NoticeType")}",
                     NotifyType.YoutubeYtDlpError => $"notified:{shardId}:ytdlperr:{jo.Value<string>("VideoId")}",
+                    // 健康檢查每輪以檢查時間當唯一鍵；同一輪重投只送一次（實際發送本來就只在 shard 0）。
+                    NotifyType.YoutubeWebSubHealth => $"notified:{shardId}:websubhealth:{FormatCheckedAt(jo)}",
                     _ => null,
                 };
             }
@@ -48,6 +51,14 @@ namespace DiscordStreamNotifyBot
             {
                 return null;
             }
+        }
+
+        private static string FormatCheckedAt(JObject jo)
+        {
+            DateTime? checkedAt = jo.Value<DateTime?>("CheckedAtUtc");
+            return checkedAt.HasValue
+                ? checkedAt.Value.ToUniversalTime().ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)
+                : StableHash(jo.ToString());
         }
 
         private static string StableHash(string value)
