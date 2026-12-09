@@ -256,7 +256,7 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
             db.YoutubeChannelSpider.Remove(crawler);
             await db.SaveChangesAsync(cancellationToken);
             // PostSubscribeRequestAsync 為 best-effort，失敗只記錄不丟例外。
-            await PostSubscribeRequestAsync(sourceId, false);
+            await PostSubscribeRequestAsync(crawler.ChannelId, false);
             Log.Info($"已移除 YouTube 頻道爬蟲 | Guild: {guildId} | Source: {sourceId}");
             return AdminSettingsMutationResult.Applied("crawler.removed", new JObject { ["sourceId"] = sourceId });
         }
