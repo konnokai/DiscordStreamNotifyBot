@@ -24,22 +24,6 @@ namespace DiscordStreamNotifyBot.Interaction
             return $"<t:{UTCTime}:F> (<t:{UTCTime}:R>)";
         }
 
-        public static DataBase.Table.Video.YTChannelType GetProductionType(this DataBase.Table.Video streamVideo)
-        {
-            using (var db = BotState.DbService.GetDbContext())
-            {
-                DataBase.Table.Video.YTChannelType type;
-                var channel = db.YoutubeChannelOwnedType.AsNoTracking().FirstOrDefault((x) => x.ChannelId == streamVideo.ChannelId);
-
-                if (channel != null)
-                    type = channel.ChannelType;
-                else
-                    type = streamVideo.ChannelType;
-
-                return type;
-            }
-        }
-
         public static string GetProductionName(this DataBase.Table.Video.YTChannelType channelType) =>
                 channelType == DataBase.Table.Video.YTChannelType.Holo ? "Hololive" : channelType == DataBase.Table.Video.YTChannelType.Nijisanji ? "彩虹社" : "其他";
 
@@ -90,20 +74,6 @@ namespace DiscordStreamNotifyBot.Interaction
             if (db.NonApprovedVideos.AsNoTracking().Any((x) => x.ChannelId == channelId)) return true;
 
             return false;
-        }
-
-        public static string GetNonApprovedChannelTitleByChannelId(this MainDbContext db, string channelId)
-        {
-            channelId = channelId.Trim();
-
-            YoutubeChannelSpider youtubeChannelSpider;
-            if ((youtubeChannelSpider = db.YoutubeChannelSpider.FirstOrDefault((x) => x.ChannelId == channelId)) != null)
-                return youtubeChannelSpider.ChannelTitle;
-
-            if (db.NonApprovedVideos.AsNoTracking().Any((x) => x.ChannelId == channelId))
-                return db.NonApprovedVideos.OrderByDescending((x) => x.ScheduledStartTime).First((x) => x.ChannelId == channelId).ChannelTitle;
-
-            return channelId;
         }
     }
 }

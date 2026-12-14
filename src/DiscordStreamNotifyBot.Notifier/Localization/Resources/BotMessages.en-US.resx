@@ -195,7 +195,7 @@
   <data name="Youtube.Notifications.ListEntry" xml:space="preserve"><value>{0} | Stream: {1} | Uploads: {2}</value></data>
   <data name="Youtube.Notifications.ListTitle" xml:space="preserve"><value>YouTube Notifications</value></data>
   <data name="Youtube.Notifications.NoEndWarning" xml:space="preserve"><value>&#10;&#10;Note: This channel currently will not receive stream-ended notifications.</value></data>
-  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;Note: This channel currently receives upload notifications only.</value></data>
+  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;Note: This channel is not approved yet, so only servers that subscribe to it explicitly receive its notifications.</value></data>
   <data name="Youtube.Notifications.ConfigureAnyFirst" xml:space="preserve"><value>No YouTube notifications are configured. Use {0} to add one first.</value></data>
   <data name="Youtube.ChannelNameMissing" xml:space="preserve"><value>__channel name unavailable__</value></data>
   <data name="Youtube.Messages.ListValue" xml:space="preserve"><value>Create events automatically: {0}&#10;New waiting room: {1}&#10;New upload: {2}&#10;Stream started: {3}&#10;Stream ended: {4}&#10;Time changed: {5}&#10;Stream deleted: {6}</value></data>

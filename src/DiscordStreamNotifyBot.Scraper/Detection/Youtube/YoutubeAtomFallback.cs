@@ -16,7 +16,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
     /// <summary>
     /// Atom feed 補償輪詢（計畫 §6.4、§9）：對全部 <c>YoutubeChannelSpider</c> 低頻抓取 canonical Atom feed，
-    /// 只把未知 video ID 交給既有 claim／<c>videos.list</c>／<c>AddOtherDataAsync</c> 流程。
+    /// 只把未知 video ID 交給既有 claim／<c>videos.list</c>／<c>ProcessDiscoveredVideoAsync</c> 流程。
     /// <para>
     /// 不是第二套偵測邏輯：HTTP、validator 與批次處理都以委派注入，本身只負責條件式 GET、逾時／429 退避與
     /// 「整個頻道處理成功後才更新 ETag／Last-Modified」。任何錯誤都不刪 crawler、不清除影片狀態。

@@ -13,9 +13,9 @@ namespace DiscordStreamNotifyBot.Interaction
         private static readonly IEmote arrow_left = new Emoji("\u2B05");
         private static readonly IEmote arrow_right = new Emoji("\u27A1");
 
-        // WithOkColor/WithErrorColor/WithRecordColor/ConvertDateTimeToDiscordMarkdown/
-        // GetProductionType/GetProductionName 已移至 Shared 的 SharedExtensions（同命名空間 Interaction，
-        // 供 Scraper 偵測層共用，計畫 §3-3）；此處刪除以免與其重複定義（擴充方法模稜兩可）。
+        // WithOkColor/WithErrorColor/WithRecordColor/ConvertDateTimeToDiscordMarkdown/GetProductionName
+        // 已移至 Shared 的 SharedExtensions（同命名空間 Interaction，供 Scraper 偵測層共用，計畫 §3-3）；
+        // 此處刪除以免與其重複定義（擴充方法模稜兩可）。
 
         public static string GetYoutubeChannelTitleByChannelId(this MainDbContext _, string channelId)
         {
@@ -37,7 +37,7 @@ namespace DiscordStreamNotifyBot.Interaction
             return channelId;
         }
 
-        // GetNonApprovedChannelTitleByChannelId 已移至 Shared 的 SharedExtensions（供偵測層共用）。
+        // GetNonApprovedChannelTitleByChannelId 已移除：警告頻道與認可頻道共用 AddOtherDataAsync，頻道標題一律取 API 的 snippet。
 
         public static string GetTwitCastingChannelTitleByScreenId(this MainDbContext _, string screenId)
         {

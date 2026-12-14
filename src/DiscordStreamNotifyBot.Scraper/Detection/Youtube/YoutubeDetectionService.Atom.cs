@@ -7,7 +7,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 {
     /// <summary>
     /// YouTube 偵測服務的 Atom fallback 部分（計畫 §9）：條件式抓取 canonical Atom feed，把未知 video ID
-    /// 交給既有 claim／<c>videos.list</c>／<c>AddOtherDataAsync</c> 流程，不建立第二套分類或通知邏輯。
+    /// 交給既有 claim／<c>videos.list</c>／<see cref="ProcessDiscoveredVideoAsync"/> 流程，不建立第二套分類或通知邏輯。
     /// 候選頻道有兩個來源：訂閱過期未確認者，以及 WebSub 健康檢查回報送件異常者（見 <see cref="ListAtomChannelIdsAsync"/>）。
     /// </summary>
     public partial class YoutubeDetectionService
@@ -60,7 +60,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         }
 
         /// <summary>
-        /// 先以既有 claim 過濾，再每 50 筆呼叫 <c>videos.list</c>，逐筆交給 <see cref="AddOtherDataAsync"/>。
+        /// 先以既有 claim 過濾，再每 50 筆呼叫 <c>videos.list</c>，逐筆交給 <see cref="ProcessDiscoveredVideoAsync"/>。
         /// 回傳未能完成處理的 video ID（呼叫端保留舊 validator）與實際查詢規模。
         /// <para>
         /// 「其他排程正在處理」不算完成：結果尚未確定時必須保留舊 validator，否則該影片可能永遠被跳過。
@@ -76,6 +76,29 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
             foreach (string videoId in videoIds)
             {
+                // 節流中的影片這輪不查，但算未完成、保留 validator。期限過後會再處理；
+                // 這裡只重抓 feed，不會增加 YouTube Data API 請求。
+                if (_pollThrottle.ShouldSkip(videoId))
+                {
+                    failed.Add(videoId);
+                    continue;
+                }
+
+                ChatOnlyPollingAction chatOnly = _chatOnlyWindow.GetPollingAction(videoId);
+                if (chatOnly == ChatOnlyPollingAction.Wait)
+                {
+                    // 聊天室窗口還在等最後確認：這輪不查，保留 validator，只更新最後看到時間。
+                    _chatOnlyWindow.Touch(videoId);
+                    failed.Add(videoId);
+                    continue;
+                }
+                if (chatOnly == ChatOnlyPollingAction.Stop)
+                {
+                    // 已做過最後確認：不再主動輪詢，也不要永遠列 failed 卡住 validator。
+                    _chatOnlyWindow.Touch(videoId);
+                    continue;
+                }
+
                 switch (ClaimUnknownVideo(videoId, claims))
                 {
                     case UnknownVideoClaim.Claimed:
@@ -123,16 +146,11 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                     try
                     {
-                        // 與 WebSub 共用同一個處置入口（已認可頻道走分類、其餘走非認可流程）；
+                        // 與 WebSub 共用同一個處置入口（警告頻道與已認可頻道都走 AddOtherDataAsync）；
                         // 回傳 false 不得算完成，否則 validator 會被提前更新、通知也不會再重試。
-                        bool completed = await ProcessDiscoveredVideoAsync(
-                            video.Id,
-                            video.Snippet.ChannelId,
-                            video.Snippet.Title,
-                            ParseApiTime(video.Snippet.PublishedAtRaw) ?? DateTime.Now,
-                            video).ConfigureAwait(false);
+                        DiscoveredVideoResult result = await ProcessDiscoveredVideoAsync(video.Id, video).ConfigureAwait(false);
 
-                        if (!completed)
+                        if (!result.Completed)
                         {
                             Log.Warn($"Atom fallback 影片未完成處理，保留舊 validator：{video.Id}");
                             continue;

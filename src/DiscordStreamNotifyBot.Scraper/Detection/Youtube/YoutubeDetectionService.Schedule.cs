@@ -1,4 +1,5 @@
 using DiscordStreamNotifyBot.Interaction;
+using DiscordStreamNotifyBot.Shared;
 using DiscordStreamNotifyBot.Shared.Messages;
 using DiscordStreamNotifyBot.SharedService.Youtube.Json;
 using HtmlAgilityPack;
@@ -34,6 +35,12 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 foreach (var streamVideo in db.OtherVideos.AsNoTracking().Where((x) => x.ScheduledStartTime > DateTime.Now && !x.IsPrivate))
                 {
                     StartReminder(streamVideo, DataBase.Table.Video.YTChannelType.Other);
+                }
+
+                // 警告頻道也要恢復到點提醒；這裡只挑未來的時間，一般影片的發布時間都在過去，不會被排成開台提醒。
+                foreach (var streamVideo in db.NonApprovedVideos.AsNoTracking().Where((x) => x.ScheduledStartTime > DateTime.Now && !x.IsPrivate))
+                {
+                    StartReminder(streamVideo, DataBase.Table.Video.YTChannelType.NonApproved);
                 }
             }
         }
@@ -76,7 +83,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                     if (url.StartsWith("https://www.youtube.com/watch"))
                     {
                         string videoId = url.Split("?v=")[1].Trim();
-                        if (TryClaimUnknownVideo(videoId, claims))
+                        if (TryClaimUnknownVideo(videoId, claims, DataBase.Table.Video.YTChannelType.Holo))
                             idList.Add(videoId);
                     }
                 }
@@ -87,66 +94,21 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                     for (int i = 0; i < idList.Count; i += 50)
                     {
-                        var video = YouTubeService.Videos.List("snippet,liveStreamingDetails");
+                        // 長度一起取回，Holo 排程也用同一份資料做偽裝貼文判定，不再額外查一次。
+                        var video = YouTubeService.Videos.List("snippet,contentDetails,liveStreamingDetails");
                         video.Id = string.Join(",", idList.Skip(i).Take(50));
                         var videoResult = await video.ExecuteAsync().ConfigureAwait(false);
                         foreach (var item in videoResult.Items)
                         {
-                            var decision = await ClassifyApiVideoAsync(item, probeFakePost: false);
-                            // 資料還不完整就不完成 claim，交給下一輪或 WebSub 重查（見 AddOtherDataAsync 的 Ignore）
-                            if (decision.Action == YoutubeApiVideoAction.Ignore)
+                            // 與 WebSub、Atom、OtherSchedule 共用同一個入口，Holo 排程不再有另一套分類與通知流程。
+                            // 回傳 false 不完成 claim，下一輪或 WebSub 會重查。
+                            if (!await AddOtherDataAsync(item, sourceType: DataBase.Table.Video.YTChannelType.Holo,
+                                    isFirstScan: isFirstHolo).ConfigureAwait(false))
+                            {
+                                Log.Warn($"Holo 影片未完成處理，保留重試：{item.Id}");
                                 continue;
-
-                            if (decision.Action == YoutubeApiVideoAction.NewVideo)
-                            {
-                                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Holo);
-
-                                Log.New($"（新影片） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
-
-                                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && !isFirstHolo)
-                                    await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.NewVideo).ConfigureAwait(false);
                             }
-                            else if (decision.Action == YoutubeApiVideoAction.Started)
-                            {
-                                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Holo);
 
-                                Log.New($"（已開台） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
-
-                                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && IsStillLive(item))
-                                    await ReminderTimerActionAsync(streamVideo);
-                            }
-                            else if (decision.Action == YoutubeApiVideoAction.Scheduled)
-                            {
-                                var startTime = decision.EventTime.Value;
-                                var streamVideo = BuildStreamVideo(item, startTime, DataBase.Table.Video.YTChannelType.Holo);
-
-                                Log.New($"（新直播） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
-
-                                if (startTime > DateTime.Now && startTime < DateTime.Now.AddDays(14))
-                                {
-                                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo))
-                                    {
-                                        if (!isFirstHolo) await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.NewStream).ConfigureAwait(false);
-                                        StartReminder(streamVideo, streamVideo.ChannelType);
-                                    }
-                                }
-                                else if (startTime > DateTime.Now.AddMinutes(-10) || item.Snippet.LiveBroadcastContent == "live")
-                                {
-                                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo))
-                                        StartReminder(streamVideo, streamVideo.ChannelType);
-                                }
-                                else addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo);
-                            }
-                            else if (decision.Action == YoutubeApiVideoAction.ActiveChatOnly)
-                            {
-                                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Holo);
-                                Log.New($"（僅偵測到直播聊天室的影片） {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
-                                addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo);
-                            }
-                            else if (decision.Action == YoutubeApiVideoAction.IgnoreFakePost)
-                            {
-                                Log.Error($"（新偽裝貼文） | {item.Snippet.ChannelTitle} ({item.Id})");
-                            }
                             claims.Complete(item.Id);
                         }
                     }
@@ -212,8 +174,11 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                         continue;
 
                     string videoId = item.Url.Split("?v=")[1].Trim();
-                    if (!TryClaimUnknownVideo(videoId, claims))
+                    // 彩虹社排程有自己的 StartAt，是有效排程；輪詢節流與聊天室窗口都不該擋掉它。
+                    if (ClaimUnknownVideo(videoId, claims) != UnknownVideoClaim.Claimed)
                         continue;
+                    // 外部排程已確認是直播，舊的聊天室窗口不用再留。
+                    _chatOnlyWindow.Remove(videoId);
                     pendingItems.Add((item, videoId));
                 }
 
@@ -243,7 +208,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                     }
 
                     Log.Info($"Nijisanji Id: {videoId}");
-                    DataBase.Table.Video streamVideo = BuildStreamVideo(video, item.StartAt.Value, DataBase.Table.Video.YTChannelType.Nijisanji);
+                    // 明確未認可的爬蟲優先，彩虹社排程也一樣，不讓它進 NijisanjiVideos。
+                    DataBase.Table.Video streamVideo = BuildStreamVideo(video, item.StartAt.Value,
+                        GetChannelType(video.Snippet.ChannelId, DataBase.Table.Video.YTChannelType.Nijisanji));
 
                     if (item.Status == "on_air") // 已開台
                     {
@@ -314,198 +281,202 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
             await Bot.RedisDb.StringSetAsync("youtube.otherStart", "0", TimeSpan.FromMinutes(4));
             Bot.IsOtherChannelSpider = true;
-            Dictionary<string, List<string>> otherVideoDic = new Dictionary<string, List<string>>();
-            var addVideoIdList = new List<string>();
-
-            using (var db = _dbService.GetDbContext())
+            try
             {
-                var channelList = db.YoutubeChannelSpider.Where((x) => db.RecordYoutubeChannel.Any((x2) => x.ChannelId == x2.YoutubeChannelId)).ToList();
-                using var httpClient = _httpClientFactory.CreateClient();
-                httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36");
-                httpClient.DefaultRequestHeaders.Add("AcceptLanguage", "zh-TW");
+                Dictionary<string, List<string>> otherVideoDic = new Dictionary<string, List<string>>();
+                var addVideoIdList = new List<string>();
 
-                Log.Info($"突襲開台檢測開始：{channelList.Count()} 個頻道");
-                foreach (var item in channelList)
+                using (var db = _dbService.GetDbContext())
                 {
-                    if (Bot.IsDisconnect) break;
+                    var channelList = db.YoutubeChannelSpider.Where((x) => db.RecordYoutubeChannel.Any((x2) => x.ChannelId == x2.YoutubeChannelId)).ToList();
+                    using var httpClient = _httpClientFactory.CreateClient();
+                    httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36");
+                    httpClient.DefaultRequestHeaders.Add("AcceptLanguage", "zh-TW");
 
-                    try
+                    Log.Info($"突襲開台檢測開始：{channelList.Count()} 個頻道");
+                    foreach (var item in channelList)
                     {
-                        if (item.ChannelTitle == null)
-                        {
-                            var ytChannel = YouTubeService.Channels.List("snippet");
-                            ytChannel.Id = item.ChannelId;
-                            item.ChannelTitle = (await ytChannel.ExecuteAsync().ConfigureAwait(false)).Items[0].Snippet.Title;
-                            db.YoutubeChannelSpider.Update(item);
-                            db.SaveChanges();
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error(ex.Demystify(), $"OtherUpdateChannelTitle {item}");
-                    }
+                        if (Bot.IsDisconnect) break;
 
-                    string videoId = "";
-
-                    foreach (var type in new string[] { "videos", "streams" })
-                    {
                         try
                         {
-                            using var responseMessage = await Policy.Handle<HttpRequestException>()
-                                .Or<WebException>((ex) => ex.Message.Contains("unavailable"))
-                                .Or<TaskCanceledException>((ex) => ex.Message.Contains("HttpClient.Timeout"))
-                                .WaitAndRetryAsync(3, (retryAttempt) =>
-                                {
-                                    var timeSpan = TimeSpan.FromSeconds(Math.Pow(2, retryAttempt));
-                                    Log.Warn($"OtherSchedule {item.ChannelId} - {type}: GET 失敗，將於 {timeSpan.TotalSeconds} 秒後重試（第 {retryAttempt} 次重試）");
-                                    return timeSpan;
-                                })
-                                .ExecuteAsync(async () =>
-                                {
-                                    var message = await httpClient.GetAsync($"https://www.youtube.com/channel/{item.ChannelId}/{type}");
-                                    if (!message.IsSuccessStatusCode)
-                                    {
-                                        Log.Warn($"OtherSchedule {item.ChannelId} - {type}: HTTP {(int)message.StatusCode} {message.StatusCode}");
-                                        try
-                                        {
-                                            message.EnsureSuccessStatusCode();
-                                        }
-                                        catch
-                                        {
-                                            message.Dispose();
-                                            throw;
-                                        }
-                                    }
-
-                                    return message;
-                                });
-
-                            var responseStatus = $"HTTP {(int)responseMessage.StatusCode} {responseMessage.StatusCode}";
-                            var response = await responseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-                            if (string.IsNullOrEmpty(response))
+                            if (item.ChannelTitle == null)
                             {
-                                Log.Warn($"OtherSchedule {item.ChannelId} - {type}: {responseStatus}，回應為空，放棄本次排程");
-                                continue;
-                            }
-
-                            var initialData = ExtractYtInitialData(response);
-                            if (initialData == null)
-                            {
-                                Log.Warn($"OtherSchedule {item.ChannelId} - {type}: {responseStatus}，ytInitialData regex 未命中，回應長度 {response.Length}");
-                                continue;
-                            }
-
-                            var jObject = JObject.Parse(initialData);
-                            var alerts = jObject["alerts"];
-
-                            if (alerts != null)
-                            {
-                                foreach (var alert in alerts)
-                                {
-                                    var alertRenderer = alert["alertRenderer"];
-                                    if (alertRenderer["type"].ToString() == "ERROR")
-                                    {
-                                        if (alertRenderer["text"]["simpleText"].ToString().Contains("未知的錯誤"))
-                                        {
-                                            Log.Warn($"{item.ChannelTitle} ({item.ChannelId}) 頻道錯誤：{alertRenderer["text"]["simpleText"]}，可能是暫時性的錯誤，跳過");
-                                            continue;
-                                        }
-
-                                        // 偵測端無 Discord owner，僅記錄（原 owner 私訊改由維運監看 log）
-                                        Log.Warn($"{item.ChannelTitle} ({item.ChannelId}) 頻道錯誤：{alertRenderer["text"]["simpleText"]}");
-                                    }
-                                }
-
-                                break;
-                            }
-
-                            List<JToken> videoList =
-                            [
-                                .. jObject.Descendants().Where((x) => x.ToString().StartsWith("\"gridVideoRenderer")),
-                                .. jObject.Descendants().Where((x) => x.ToString().StartsWith("\"videoRenderer")),
-                                .. jObject.SelectTokens("$..richItemRenderer..watchEndpoint"),
-                            ];
-
-                            if (!otherVideoDic.ContainsKey(item.ChannelId))
-                            {
-                                otherVideoDic.Add(item.ChannelId, new List<string>());
-                            }
-
-                            foreach (var item2 in videoList)
-                            {
-                                try
-                                {
-                                    if (item2 is JObject videoRenderer)
-                                    {
-                                        videoId = videoRenderer.Value<string>("videoId");
-                                    }
-                                    else
-                                    {
-                                        var itemJson = item2.ToString();
-                                        var objectStart = itemJson.IndexOf("{");
-                                        if (objectStart < 0) continue;
-                                        videoId = JObject.Parse(itemJson.Substring(objectStart)).Value<string>("videoId");
-                                    }
-
-                                    if (string.IsNullOrEmpty(videoId)) continue;
-
-                                    if (!otherVideoDic[item.ChannelId].Contains(videoId))
-                                    {
-                                        otherVideoDic[item.ChannelId].Add(videoId);
-                                        if (TryClaimUnknownVideo(videoId, claims))
-                                            addVideoIdList.Add(videoId);
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    Log.Error(ex.Demystify(), $"OtherSchedule {item.ChannelId} - {type}: GetVideoId");
-                                }
+                                var ytChannel = YouTubeService.Channels.List("snippet");
+                                ytChannel.Id = item.ChannelId;
+                                item.ChannelTitle = (await ytChannel.ExecuteAsync().ConfigureAwait(false)).Items[0].Snippet.Title;
+                                db.YoutubeChannelSpider.Update(item);
+                                db.SaveChanges();
                             }
                         }
                         catch (Exception ex)
                         {
-                            try { otherVideoDic[item.ChannelId].Remove(videoId); }
-                            catch (Exception) { }
-                            Log.Error(ex.Demystify(), $"OtherSchedule {item.ChannelId} - {type}: GetVideoList");
+                            Log.Error(ex.Demystify(), $"OtherUpdateChannelTitle {item}");
+                        }
+
+                        string videoId = "";
+
+                        foreach (var type in new string[] { "videos", "streams" })
+                        {
+                            try
+                            {
+                                using var responseMessage = await Policy.Handle<HttpRequestException>()
+                                    .Or<WebException>((ex) => ex.Message.Contains("unavailable"))
+                                    .Or<TaskCanceledException>((ex) => ex.Message.Contains("HttpClient.Timeout"))
+                                    .WaitAndRetryAsync(3, (retryAttempt) =>
+                                    {
+                                        var timeSpan = TimeSpan.FromSeconds(Math.Pow(2, retryAttempt));
+                                        Log.Warn($"OtherSchedule {item.ChannelId} - {type}: GET 失敗，將於 {timeSpan.TotalSeconds} 秒後重試（第 {retryAttempt} 次重試）");
+                                        return timeSpan;
+                                    })
+                                    .ExecuteAsync(async () =>
+                                    {
+                                        var message = await httpClient.GetAsync($"https://www.youtube.com/channel/{item.ChannelId}/{type}");
+                                        if (!message.IsSuccessStatusCode)
+                                        {
+                                            Log.Warn($"OtherSchedule {item.ChannelId} - {type}: HTTP {(int)message.StatusCode} {message.StatusCode}");
+                                            try
+                                            {
+                                                message.EnsureSuccessStatusCode();
+                                            }
+                                            catch
+                                            {
+                                                message.Dispose();
+                                                throw;
+                                            }
+                                        }
+
+                                        return message;
+                                    });
+
+                                var responseStatus = $"HTTP {(int)responseMessage.StatusCode} {responseMessage.StatusCode}";
+                                var response = await responseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                                if (string.IsNullOrEmpty(response))
+                                {
+                                    Log.Warn($"OtherSchedule {item.ChannelId} - {type}: {responseStatus}，回應為空，放棄本次排程");
+                                    continue;
+                                }
+
+                                var initialData = ExtractYtInitialData(response);
+                                if (initialData == null)
+                                {
+                                    Log.Warn($"OtherSchedule {item.ChannelId} - {type}: {responseStatus}，ytInitialData regex 未命中，回應長度 {response.Length}");
+                                    continue;
+                                }
+
+                                var jObject = JObject.Parse(initialData);
+                                var alerts = jObject["alerts"];
+
+                                if (alerts != null)
+                                {
+                                    foreach (var alert in alerts)
+                                    {
+                                        var alertRenderer = alert["alertRenderer"];
+                                        if (alertRenderer["type"].ToString() == "ERROR")
+                                        {
+                                            if (alertRenderer["text"]["simpleText"].ToString().Contains("未知的錯誤"))
+                                            {
+                                                Log.Warn($"{item.ChannelTitle} ({item.ChannelId}) 頻道錯誤：{alertRenderer["text"]["simpleText"]}，可能是暫時性的錯誤，跳過");
+                                                continue;
+                                            }
+
+                                            // 偵測端無 Discord owner，僅記錄（原 owner 私訊改由維運監看 log）
+                                            Log.Warn($"{item.ChannelTitle} ({item.ChannelId}) 頻道錯誤：{alertRenderer["text"]["simpleText"]}");
+                                        }
+                                    }
+
+                                    break;
+                                }
+
+                                List<JToken> videoList =
+                                [
+                                    .. jObject.Descendants().Where((x) => x.ToString().StartsWith("\"gridVideoRenderer")),
+                                    .. jObject.Descendants().Where((x) => x.ToString().StartsWith("\"videoRenderer")),
+                                    .. jObject.SelectTokens("$..richItemRenderer..watchEndpoint"),
+                                ];
+
+                                if (!otherVideoDic.ContainsKey(item.ChannelId))
+                                {
+                                    otherVideoDic.Add(item.ChannelId, new List<string>());
+                                }
+
+                                foreach (var item2 in videoList)
+                                {
+                                    try
+                                    {
+                                        if (item2 is JObject videoRenderer)
+                                        {
+                                            videoId = videoRenderer.Value<string>("videoId");
+                                        }
+                                        else
+                                        {
+                                            var itemJson = item2.ToString();
+                                            var objectStart = itemJson.IndexOf("{");
+                                            if (objectStart < 0) continue;
+                                            videoId = JObject.Parse(itemJson.Substring(objectStart)).Value<string>("videoId");
+                                        }
+
+                                        if (string.IsNullOrEmpty(videoId)) continue;
+
+                                        if (!otherVideoDic[item.ChannelId].Contains(videoId))
+                                        {
+                                            otherVideoDic[item.ChannelId].Add(videoId);
+                                            if (TryClaimUnknownVideo(videoId, claims))
+                                                addVideoIdList.Add(videoId);
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Log.Error(ex.Demystify(), $"OtherSchedule {item.ChannelId} - {type}: GetVideoId");
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                try { otherVideoDic[item.ChannelId].Remove(videoId); }
+                                catch (Exception) { }
+                                Log.Error(ex.Demystify(), $"OtherSchedule {item.ChannelId} - {type}: GetVideoList");
+                            }
                         }
                     }
-                }
 
-                for (int i = 0; i < addVideoIdList.Count; i += 50)
-                {
-                    if (Bot.IsDisconnect) break;
+                    for (int i = 0; i < addVideoIdList.Count; i += 50)
+                    {
+                        if (Bot.IsDisconnect) break;
 
-                    IEnumerable<Video> videos;
-                    try
-                    {
-                        videos = await GetVideosAsync(addVideoIdList.Skip(i).Take(50));
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"OtherSchedule-GetVideosAsync: {ex}");
-                        Bot.IsOtherChannelSpider = false;
-                        return;
-                    }
-
-                    foreach (var item in videos ?? [])
-                    {
+                        IEnumerable<Video> videos;
                         try
                         {
-                            if (await AddOtherDataAsync(item))
-                                claims.Complete(item.Id);
-                            else
-                                Log.Warn($"影片未完成處理，保留重試：{item.Id}");
+                            videos = await GetVideosAsync(addVideoIdList.Skip(i).Take(50));
                         }
                         catch (Exception ex)
                         {
-                            Log.Error(ex.Demystify(), $"OtherAddSchedule {item.Id}");
+                            Log.Error($"OtherSchedule-GetVideosAsync: {ex}");
+                            return;
+                        }
+
+                        foreach (var item in videos ?? [])
+                        {
+                            try
+                            {
+                                if (await AddOtherDataAsync(item, isFirstScan: isFirstOther))
+                                    claims.Complete(item.Id);
+                                else
+                                    Log.Warn($"影片未完成處理，保留重試：{item.Id}");
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Error(ex.Demystify(), $"OtherAddSchedule {item.Id}");
+                            }
                         }
                     }
                 }
             }
-
-            Bot.IsOtherChannelSpider = false; isFirstOther = false;
+            finally
+            {
+                Bot.IsOtherChannelSpider = false; isFirstOther = false;
+            }
         }
 
         private async Task CheckScheduleTime()
@@ -547,69 +518,31 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                             DateTime? startTime = null;
                             if (!string.IsNullOrEmpty(scheduledStartTimeRaw))
                             {
-                                if (DateTime.TryParse(scheduledStartTimeRaw, out var parsedStartTime))
-                                    startTime = parsedStartTime;
-                                else
+                                if (!DateTime.TryParse(scheduledStartTimeRaw, out var parsedStartTime))
+                                {
                                     Log.Error($"CheckScheduleTime-Parse: {reminder.Key} / {scheduledStartTimeRaw}");
+                                    continue;
+                                }
+
+                                startTime = parsedStartTime;
                             }
 
-                            var action = YoutubeReminderPolicy.ReconcileBatch(
+                            var action = YoutubeReminderPolicy.Decide(new YoutubeReminderFacts(
                                 item != null,
                                 item?.LiveStreamingDetails != null,
-                                !string.IsNullOrEmpty(scheduledStartTimeRaw),
                                 startTime,
+                                ParseApiTime(item?.LiveStreamingDetails?.ActualStartTimeRaw),
+                                ParseApiTime(item?.LiveStreamingDetails?.ActualEndTimeRaw),
                                 reminder.Value.StreamVideo.ScheduledStartTime,
-                                DateTime.Now);
+                                DateTime.Now,
+                                IsReminderCallback: false));
 
-                            if (action == YoutubeReminderReconciliationAction.KeepExisting)
-                                continue;
+                            if (action == YoutubeReminderAction.PublishChange)
+                                changeVideoNum++;
 
-                            if (!RemoveReminder(reminder.Key, reminder.Value.StreamVideo, reminder.Value))
-                                continue;
-
-                            if (action == YoutubeReminderReconciliationAction.PublishDeleteAndRemove)
-                            {
-                                Log.Warn($"CheckScheduleTime-VideoResult-{reminder.Key}: 已刪除直播");
-                                await PublishYoutubeNotificationAsync(reminder.Value.StreamVideo, YoutubeNoticeType.Delete).ConfigureAwait(false);
-
-                                reminder.Value.StreamVideo.IsPrivate = true;
-                                db.UpdateAndSave(reminder.Value.StreamVideo);
-                                continue;
-                            }
-
-                            if (action == YoutubeReminderReconciliationAction.PublishStartAndRemove)
-                            {
-                                // 可能是影片已開播或排程資訊不完整，因此移除提醒並發布開台通知。
-                                await PublishYoutubeNotificationAsync(reminder.Value.StreamVideo, YoutubeNoticeType.Start).ConfigureAwait(false);
-                                continue;
-                            }
-
-                            var previousScheduledStartTime = reminder.Value.StreamVideo.ScheduledStartTime;
-                            changeVideoNum++;
-                            try
-                            {
-                                var streamVideo = BuildStreamVideo(item, startTime.Value, reminder.Value.StreamVideo.ChannelType);
-
-                                SaveStreamVideoChange(db, GetDbVideoByType(db, reminder.Value.StreamVideo), streamVideo, (x) =>
-                                {
-                                    x.ChannelTitle = streamVideo.ChannelTitle;
-                                    x.VideoTitle = streamVideo.VideoTitle;
-                                    x.ScheduledStartTime = streamVideo.ScheduledStartTime;
-                                }, "直播時間");
-
-                                Log.Info($"直播時間已變更 {streamVideo.ChannelTitle} - {streamVideo.VideoTitle}：{previousScheduledStartTime:O} -> {startTime:O}");
-
-                                if (action == YoutubeReminderReconciliationAction.PublishChange)
-                                {
-                                    await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.ChangeTime,
-                                        previousScheduledStartTime: previousScheduledStartTime).ConfigureAwait(false);
-                                    StartReminder(streamVideo, streamVideo.ChannelType);
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Error($"CheckScheduleTime-HasValue: {ex}");
-                            }
+                            // 與到點提醒共用同一個處置流程；批次已取得的資料直接沿用，不再查 API。
+                            await ApplyReminderActionAsync(action, reminder.Value.StreamVideo, item, startTime,
+                                reminder.Value, db).ConfigureAwait(false);
                         }
                         catch (Exception ex)
                         {
@@ -631,12 +564,28 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         }
 
         /// <summary>
-        /// 既有影片分類與通知入口；回傳 false 代表通知發布失敗（影片已分類但未成功送入匯流排），
-        /// 讓呼叫端（Atom fallback）保留舊 validator，下一輪可重新處理。
+        /// 既有影片分類與通知入口；警告頻道與已認可頻道、Holo／彩虹社／其他排程與 WebSub 都走這裡。
+        /// 回傳 false 代表還沒處理完成（資料不完整、已過排程卻沒開台、發布失敗），
+        /// 呼叫端不得完成 claim，之後的 WebSub 或下一輪排程才能重新處理。
         /// </summary>
-        public async Task<bool> AddOtherDataAsync(Video item, bool isFromRNRS = false)
+        /// <param name="notifyOnFirstScan">WebSub 與 Atom 是即時事件，第一次掃描也要通知。</param>
+        /// <param name="isFirstScan">這個來源是不是程序啟動後的第一次掃描；是的話先不發新影片與新直播通知。</param>
+        /// <param name="sourceType">來源本身的類型：Holo／彩虹社排程帶入自己的分類，其他來源用 <c>Other</c>。</param>
+        /// <param name="onClassified">分類完成後回報給呼叫端；WebSub 用來分辨「仍是聊天室」與暫時失敗。</param>
+        internal async Task<bool> AddOtherDataAsync(Video item, bool notifyOnFirstScan = false, bool isFirstScan = false,
+            DataBase.Table.Video.YTChannelType sourceType = DataBase.Table.Video.YTChannelType.Other,
+            Action<YoutubeApiVideoAction> onClassified = null)
         {
             var decision = await ClassifyApiVideoAsync(item);
+            onClassified?.Invoke(decision.Action);
+            // 已正常分類或確定不是直播：不用再管聊天室窗口。Ignore 代表資料還沒到齊，留給期滿最後確認。
+            // 移除時取回第一次看到的來源，WebSub 喚醒即使還沒有資料庫歷史也能保留 Holo／彩虹社分類。
+            if (decision.Action is not (YoutubeApiVideoAction.ActiveChatOnly or YoutubeApiVideoAction.Ignore)
+                && _chatOnlyWindow.TryRemove(item.Id, out ChatOnlyWindowItem savedChatOnly))
+            {
+                sourceType = YoutubeChatOnlyWindow.PreferSavedSource(sourceType, savedChatOnly.SourceType);
+            }
+
             if (decision.Action == YoutubeApiVideoAction.IgnoreFakePost)
             {
                 Log.Error($"（新偽裝貼文） | {item.Snippet.ChannelTitle} ({item.Id})");
@@ -645,12 +594,12 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
             if (decision.Action == YoutubeApiVideoAction.NewVideo)
             {
-                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Other);
+                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, sourceType);
 
-                streamVideo.ChannelType = streamVideo.GetProductionType();
+                streamVideo.ChannelType = GetChannelType(streamVideo.ChannelId, sourceType);
                 Log.New($"（新影片） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
 
-                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && !isFirstOther && !isFromRNRS && streamVideo.ScheduledStartTime > DateTime.Now.AddDays(-2))
+                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && (notifyOnFirstScan || !isFirstScan) && streamVideo.ScheduledStartTime > DateTime.Now.AddDays(-2))
                 {
                     if (!await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.NewVideo).ConfigureAwait(false))
                     {
@@ -661,14 +610,15 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             }
             else if (decision.Action == YoutubeApiVideoAction.Started)
             {
-                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Other);
+                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, sourceType);
 
-                streamVideo.ChannelType = streamVideo.GetProductionType();
+                streamVideo.ChannelType = GetChannelType(streamVideo.ChannelId, sourceType);
                 Log.New($"（已開台） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId}) | {item.Snippet.LiveBroadcastContent} / 關台 {item.LiveStreamingDetails?.ActualEndTimeRaw ?? "無"}");
 
-                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && IsStillLive(item) && !isFromRNRS)
+                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && IsStillLive(item))
                 {
-                    if (!await ReminderTimerActionAsync(streamVideo).ConfigureAwait(false))
+                    // 已經有這部影片的資料，直接沿用，不再查一次 API。
+                    if (!await ReminderTimerActionAsync(streamVideo, prefetched: item).ConfigureAwait(false))
                     {
                         addNewStreamVideo.TryRemove(streamVideo.VideoId, out _);
                         return false;
@@ -678,16 +628,16 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             else if (decision.Action == YoutubeApiVideoAction.Scheduled)
             {
                 var startTime = decision.EventTime.Value;
-                var streamVideo = BuildStreamVideo(item, startTime, DataBase.Table.Video.YTChannelType.Other);
+                var streamVideo = BuildStreamVideo(item, startTime, sourceType);
 
-                streamVideo.ChannelType = streamVideo.GetProductionType();
+                streamVideo.ChannelType = GetChannelType(streamVideo.ChannelId, sourceType);
                 Log.New($"（新直播） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
 
                 if (startTime > DateTime.Now && startTime < DateTime.Now.AddDays(14))
                 {
-                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && !isFromRNRS)
+                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo))
                     {
-                        if (!isFirstOther
+                        if ((notifyOnFirstScan || !isFirstScan)
                             && !await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.NewStream).ConfigureAwait(false))
                         {
                             addNewStreamVideo.TryRemove(streamVideo.VideoId, out _);
@@ -699,17 +649,33 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 }
                 else if (startTime > DateTime.Now.AddMinutes(-10) || item.Snippet.LiveBroadcastContent == "live")
                 {
-                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && !isFromRNRS)
+                    if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo))
                         StartReminder(streamVideo, streamVideo.ChannelType);
                 }
-                else addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo);
+                else
+                {
+                    // 排程時間已過超過 10 分鐘卻還是 upcoming，多半是廢棄的待機室。
+                    // 不能寫入已知或完成 claim，否則之後真正開台時的 WebSub 會被擋掉；也不要發舊的開台通知。
+                    // 輪詢先節流，開台時的 WebSub 不受影響。
+                    Log.Warn($"排程時間已過仍未開台，保留給後續 WebSub：{streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
+                    _pollThrottle.Mark(streamVideo.VideoId);
+                    return false;
+                }
             }
             else if (decision.Action == YoutubeApiVideoAction.ActiveChatOnly)
             {
-                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Other);
+                var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, sourceType);
 
                 Log.New($"（僅偵測到直播聊天室的影片） {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
-                addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo);
+                // 只有聊天室、還沒有開台時間：寫入已知會擋掉後續 WebSub。
+                // 從第一次看到起算 30 分鐘，期滿由背景確認一次；後續事件不會延長或重開。
+                _chatOnlyWindow.Observe(streamVideo.VideoId, sourceType);
+                if (_chatOnlyWindow.IsExpired(streamVideo.VideoId))
+                {
+                    // 後到的 WebSub 期滿仍會即時查一次；這次仍是聊天室就等於做過最後確認。
+                    _chatOnlyWindow.MarkFinalCheckDone(streamVideo.VideoId);
+                }
+                return false;
             }
             else if (decision.Action == YoutubeApiVideoAction.Ignore)
             {
@@ -725,16 +691,51 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         private static bool IsStillLive(Video item)
             => string.IsNullOrEmpty(item.LiveStreamingDetails?.ActualEndTimeRaw);
 
-        private async Task<YoutubeApiVideoDecision> ClassifyApiVideoAsync(Video item, bool probeFakePost = true)
+        /// <summary>
+        /// 決定影片存哪一張表：先看爬蟲認可，只有需要時才補查擁有類型與歷史兩大箱。
+        /// 錄影清單不算在內，錄影與認可不一樣。
+        /// </summary>
+        /// <param name="sourceType">Holo／彩虹社排程帶入自己的分類，其他來源用 <c>Other</c>。</param>
+        private DataBase.Table.Video.YTChannelType GetChannelType(string channelId,
+            DataBase.Table.Video.YTChannelType sourceType = DataBase.Table.Video.YTChannelType.Other)
+        {
+            using var db = _dbService.GetDbContext();
+
+            bool? crawlerTrusted = db.YoutubeChannelSpider.AsNoTracking()
+                .Where((x) => x.ChannelId == channelId)
+                .Select((x) => (bool?)x.IsTrustedChannel)
+                .FirstOrDefault();
+
+            // 明確未認可，或來源本身就是兩大箱排程：不必再查擁有類型與歷史資料。
+            if (crawlerTrusted == false || sourceType != DataBase.Table.Video.YTChannelType.Other)
+                return YoutubeChannelTypePolicy.Resolve(crawlerTrusted, sourceType, null, null);
+
+            DataBase.Table.Video.YTChannelType? ownedType = db.YoutubeChannelOwnedType.AsNoTracking()
+                .Where((x) => x.ChannelId == channelId)
+                .Select((x) => (DataBase.Table.Video.YTChannelType?)x.ChannelType)
+                .FirstOrDefault();
+
+            DataBase.Table.Video.YTChannelType? historicalType = null;
+            if (ownedType is null)
+            {
+                if (db.HoloVideos.AsNoTracking().Any((x) => x.ChannelId == channelId))
+                    historicalType = DataBase.Table.Video.YTChannelType.Holo;
+                else if (db.NijisanjiVideos.AsNoTracking().Any((x) => x.ChannelId == channelId))
+                    historicalType = DataBase.Table.Video.YTChannelType.Nijisanji;
+            }
+
+            return YoutubeChannelTypePolicy.Resolve(crawlerTrusted, sourceType, ownedType, historicalType);
+        }
+
+        private async Task<YoutubeApiVideoDecision> ClassifyApiVideoAsync(Video item)
         {
             bool isFifteenSecondUpload = false;
             bool commentsDisabled = false;
-            if (probeFakePost && item.LiveStreamingDetails == null)
+            // 長度跟 snippet 一起取回，不用再查一次；只有 15 秒短片才花一次留言查詢。
+            if (item.LiveStreamingDetails == null && item.ContentDetails?.Duration == "PT15S")
             {
-                var videoContent = await GetVideoDurationAsync(item.Id);
-                isFifteenSecondUpload = videoContent?.ContentDetails?.Duration == "PT15S";
-                if (isFifteenSecondUpload)
-                    commentsDisabled = await GetCommentThreadsIsDisabledAsync(item.Id);
+                isFifteenSecondUpload = true;
+                commentsDisabled = await GetCommentThreadsIsDisabledAsync(item.Id);
             }
 
             return YoutubeApiVideoPolicy.Classify(new YoutubeApiVideoFacts(
@@ -744,7 +745,8 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 ParseApiTime(item.LiveStreamingDetails?.ScheduledStartTimeRaw),
                 !string.IsNullOrEmpty(item.LiveStreamingDetails?.ActiveLiveChatId),
                 isFifteenSecondUpload,
-                commentsDisabled));
+                commentsDisabled,
+                item.Snippet.LiveBroadcastContent));
         }
 
         private static DateTime? ParseApiTime(string value)
@@ -790,42 +792,60 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 ChannelType = channelType
             };
 
-        /// <summary>將 <see cref="addNewStreamVideo"/> 中指定 <paramref name="channelType"/> 的影片寫入資料庫後移除，收斂 SaveDateBase 的四段重複。</summary>
+        /// <summary>
+        /// 將 <see cref="addNewStreamVideo"/> 中指定 <paramref name="channelType"/> 的影片寫入資料庫，
+        /// 確定存檔成功才移除暫存；寫入失敗時留著下一輪重試。
+        /// </summary>
         private static int SaveVideosByType<T>(DataBase.MainDbContext db, DbSet<T> dbSet,
             DataBase.Table.Video.YTChannelType channelType, string logName) where T : DataBase.Table.Video, new()
         {
-            if (!addNewStreamVideo.Any((x) => x.Value.ChannelType == channelType))
+            var items = addNewStreamVideo.Where((x) => x.Value.ChannelType == channelType).ToArray();
+            if (items.Length == 0)
                 return 0;
 
-            int saved = 0;
-            foreach (var item in addNewStreamVideo.Where((x) => x.Value.ChannelType == channelType))
+            var pending = new List<KeyValuePair<string, DataBase.Table.Video>>();
+            foreach (var item in items)
             {
-                if (!dbSet.AsNoTracking().Any((x) => x.VideoId == item.Key))
+                if (dbSet.AsNoTracking().Any((x) => x.VideoId == item.Key))
                 {
-                    try
-                    {
-                        dbSet.Add(new T
-                        {
-                            ChannelId = item.Value.ChannelId,
-                            ChannelTitle = item.Value.ChannelTitle,
-                            VideoId = item.Value.VideoId,
-                            VideoTitle = item.Value.VideoTitle,
-                            ScheduledStartTime = item.Value.ScheduledStartTime,
-                            ChannelType = item.Value.ChannelType,
-                            IsPrivate = item.Value.IsPrivate
-                        });
-                        saved++;
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error(ex.Demystify(), $"Save{logName}Video: {item.Key}");
-                    }
+                    addNewStreamVideo.TryRemove(item);
+                    continue;
                 }
 
-                addNewStreamVideo.Remove(item.Key, out _);
+                dbSet.Add(new T
+                {
+                    ChannelId = item.Value.ChannelId,
+                    ChannelTitle = item.Value.ChannelTitle,
+                    VideoId = item.Value.VideoId,
+                    VideoTitle = item.Value.VideoTitle,
+                    ScheduledStartTime = item.Value.ScheduledStartTime,
+                    ChannelType = item.Value.ChannelType,
+                    IsPrivate = item.Value.IsPrivate
+                });
+                pending.Add(item);
             }
 
-            Log.Info($"{logName} 資料庫已儲存：{db.SaveChanges()} 筆");
+            int saved = 0;
+            if (pending.Count > 0)
+            {
+                try
+                {
+                    saved = db.SaveChanges();
+                }
+                catch (Exception ex)
+                {
+                    // 沒寫進去就不能移除暫存；清掉追蹤中的 entity，免得下一個類型跟著存檔失敗。
+                    db.ChangeTracker.Clear();
+                    Log.Error(ex.Demystify(), $"Save{logName}Video: {string.Join(", ", pending.Select((x) => x.Key))}");
+                    return saved;
+                }
+
+                // 只移除這次寫入的那幾筆，避免蓋掉同一部影片較新的暫存資料。
+                foreach (var item in pending)
+                    addNewStreamVideo.TryRemove(item);
+            }
+
+            Log.Info($"{logName} 資料庫已儲存：{saved} 筆");
             return saved;
         }
 
