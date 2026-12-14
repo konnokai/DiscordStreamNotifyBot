@@ -93,6 +93,10 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                         foreach (var item in videoResult.Items)
                         {
                             var decision = await ClassifyApiVideoAsync(item, probeFakePost: false);
+                            // 資料還不完整就不完成 claim，交給下一輪或 WebSub 重查（見 AddOtherDataAsync 的 Ignore）
+                            if (decision.Action == YoutubeApiVideoAction.Ignore)
+                                continue;
+
                             if (decision.Action == YoutubeApiVideoAction.NewVideo)
                             {
                                 var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Holo);
@@ -108,7 +112,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                                 Log.New($"（已開台） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
 
-                                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && item.Snippet.LiveBroadcastContent == "live")
+                                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && IsStillLive(item))
                                     await ReminderTimerActionAsync(streamVideo);
                             }
                             else if (decision.Action == YoutubeApiVideoAction.Scheduled)
@@ -491,7 +495,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                             if (await AddOtherDataAsync(item))
                                 claims.Complete(item.Id);
                             else
-                                Log.Warn($"通知發布失敗，保留重試：{item.Id}");
+                                Log.Warn($"影片未完成處理，保留重試：{item.Id}");
                         }
                         catch (Exception ex)
                         {
@@ -660,9 +664,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 var streamVideo = BuildStreamVideo(item, decision.EventTime.Value, DataBase.Table.Video.YTChannelType.Other);
 
                 streamVideo.ChannelType = streamVideo.GetProductionType();
-                Log.New($"（已開台） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
+                Log.New($"（已開台） | {streamVideo.ScheduledStartTime} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId}) | {item.Snippet.LiveBroadcastContent} / 關台 {item.LiveStreamingDetails?.ActualEndTimeRaw ?? "無"}");
 
-                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && item.Snippet.LiveBroadcastContent == "live" && !isFromRNRS)
+                if (addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo) && IsStillLive(item) && !isFromRNRS)
                 {
                     if (!await ReminderTimerActionAsync(streamVideo).ConfigureAwait(false))
                     {
@@ -707,9 +711,19 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 Log.New($"（僅偵測到直播聊天室的影片） {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({streamVideo.VideoId})");
                 addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo);
             }
+            else if (decision.Action == YoutubeApiVideoAction.Ignore)
+            {
+                // 剛建立的待機室或首播可能還沒有排程時間。當成完成的話 claim 會留 24 小時，之後的 WebSub 全被略過。
+                Log.Warn($"影片還沒有開始時間，不算完成：{item.Snippet.ChannelTitle} - {item.Snippet.Title} ({item.Id})");
+                return false;
+            }
 
             return true;
         }
+
+        // 開台後幾秒內 API 可能已有 actualStartTime，liveBroadcastContent 卻還不是 live，所以改看有沒有關台時間。
+        private static bool IsStillLive(Video item)
+            => string.IsNullOrEmpty(item.LiveStreamingDetails?.ActualEndTimeRaw);
 
         private async Task<YoutubeApiVideoDecision> ClassifyApiVideoAsync(Video item, bool probeFakePost = true)
         {
