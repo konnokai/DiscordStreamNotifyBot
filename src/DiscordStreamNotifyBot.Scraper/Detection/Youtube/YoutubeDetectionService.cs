@@ -27,6 +27,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         public YouTubeService YouTubeService => _apiService.YouTubeService;
 
         private static readonly TimeSpan NewStreamClaimTtl = TimeSpan.FromHours(24);
+        private static readonly TimeSpan[] WebSubRetryDelays = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10)];
         private static ConcurrentDictionary<string, TableVideo> addNewStreamVideo = new();
 
         private readonly YoutubeVideoClaimCache _newStreamClaims = new(TimeProvider.System, NewStreamClaimTtl);
@@ -328,25 +329,54 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                     return;
                 }
 
-                // 與 Atom fallback 共用同一組 claim 與同一個處置入口，兩邊不會各自查 API 後重複通知（計畫 §5.6、§9.4）。
-                using var claims = _newStreamClaims.CreateBatch();
-
                 try
                 {
-                    if (ClaimUnknownVideo(youtubePubSubNotification.VideoId, claims) != UnknownVideoClaim.Claimed)
+                    // 剛建立的待機室可能要等到開台才會再送 WebSub，所以失敗時隔幾分鐘自己重查。
+                    // 每一輪重新取 claim、等待時不佔著：開台那次的 WebSub 要能馬上處理，手動加入的影片也會在下一輪被判成已知。
+                    for (int attempt = 0; ; attempt++)
                     {
-                        Log.Info($"{channel} - （已知或處理中） {youtubePubSubNotification.ChannelId}：{youtubePubSubNotification.VideoId}");
-                        return;
-                    }
+                        // 與 Atom fallback 共用同一組 claim 與同一個處置入口，兩邊不會各自查 API 後重複通知（計畫 §5.6、§9.4）。
+                        using (var claims = _newStreamClaims.CreateBatch())
+                        {
+                            if (ClaimUnknownVideo(youtubePubSubNotification.VideoId, claims) != UnknownVideoClaim.Claimed)
+                            {
+                                if (attempt == 0)
+                                    Log.Info($"{channel} - （已知或處理中） {youtubePubSubNotification.ChannelId}：{youtubePubSubNotification.VideoId}");
+                                break;
+                            }
 
-                    if (await ProcessDiscoveredVideoAsync(
-                            youtubePubSubNotification.VideoId,
-                            youtubePubSubNotification.ChannelId,
-                            youtubePubSubNotification.Title,
-                            youtubePubSubNotification.Published).ConfigureAwait(false))
-                    {
-                        claims.Complete(youtubePubSubNotification.VideoId);
+                            try
+                            {
+                                if (await ProcessDiscoveredVideoAsync(
+                                        youtubePubSubNotification.VideoId,
+                                        youtubePubSubNotification.ChannelId,
+                                        youtubePubSubNotification.Title,
+                                        youtubePubSubNotification.Published).ConfigureAwait(false))
+                                {
+                                    claims.Complete(youtubePubSubNotification.VideoId);
+                                    if (attempt > 0)
+                                        Log.Info($"{channel} - 第 {attempt} 次重查完成：{youtubePubSubNotification.VideoId}");
+                                    break;
+                                }
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException || !GracefulShutdown.Token.IsCancellationRequested)
+                            {
+                                // API 或 DB 短暫異常也照樣重查，不要讓這部影片直接放棄
+                                Log.Error(ex.Demystify(), $"PubSub-CreateOrUpdate: {youtubePubSubNotification.VideoId}（第 {attempt} 次重查）");
+                            }
+                        }
+
+                        if (attempt >= WebSubRetryDelays.Length)
+                        {
+                            Log.Warn($"{channel} - 重查 {WebSubRetryDelays.Length} 次仍未完成，交給後續 WebSub 或 Atom：{youtubePubSubNotification.VideoId}");
+                            break;
+                        }
+
+                        await Task.Delay(WebSubRetryDelays[attempt], GracefulShutdown.Token).ConfigureAwait(false);
                     }
+                }
+                catch (OperationCanceledException) when (GracefulShutdown.Token.IsCancellationRequested)
+                {
                 }
                 catch (Exception ex)
                 {

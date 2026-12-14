@@ -719,3 +719,18 @@ git diff --check                                     # 無輸出（僅既有 LF/
 Scraper 每天 06:00 逐頻道查詢 Google Hub 的 subscription-details，檢查訂閱是否真的有在送件（見 `docs/YOUTUBE_WEBSUB_HEALTH_CHECK_PLAN.md`）。Hub 回報送件異常（`DeliveryFailing`、`NotVerified`、`HubError`、`MissingSecret`）的頻道會寫入 Redis 集合 `youtube:websub:delivery-unhealthy`（DB 0，TTL 26 小時），`ListAtomChannelIdsAsync` 把集合內的頻道與原本「訂閱過期未確認」的條件取聯集，一併由 Atom fallback 補抓。
 
 這補上了 §5.2 的已知限制的一部分：Hub 訂閱看似被續訂確認、卻靜默停止送件的頻道，現在至少每天會被發現並進入補抓名單，不必等到訂閱過期。代價是異常期間這些頻道每 15 分鐘會多抓一次 feed（feed 不支援條件式 GET，整份下載），頻道數量級在數百個時是可接受的補漏成本。
+
+## 20. 剛建立的待機室資料不完整（2026-12-14 修正）
+
+WebSub 在影片建立後幾秒內就會送件。這時 YouTube API 回傳的直播或首播影片可能已有 `liveStreamingDetails`，卻還沒有 `scheduledStartTime`、`actualStartTime` 與聊天室。`YoutubeApiVideoPolicy` 把這種影片判成 `Ignore`。
+
+修正前，`AddOtherDataAsync` 對 `Ignore` 回傳 true，claim 被當成完成並保留 24 小時。之後同一部影片的 WebSub 都被判成「已知或處理中」，影片沒有寫入資料庫，也沒有新直播通知與開台提醒。trusted 頻道一天約有十多部影片因此漏掉。
+
+現在的行為：
+
+- `AddOtherDataAsync` 對 `Ignore` 記一筆 Warn 並回傳 false，claim 交給 batch 釋放。錄影頻道（OtherSchedule）與 Atom 候選頻道下一輪會重試；其他 trusted 頻道只靠下面的 WebSub 重查與之後的 WebSub。
+- WebSub 訂閱者處理失敗時，依 1、3、10 分鐘的間隔重查。每一輪重新取 claim，等待期間不佔 claim，所以開台那次的 WebSub 可以馬上處理；別的來源先處理完，下一輪會判成已知並結束。API 或 DB 拋出例外也算失敗，照樣重查。重查成功時會記錄是第幾次。三次後仍失敗就放棄，交給之後的 WebSub。
+- Holo 排程遇到 `Ignore` 也不完成 claim。
+- 手動加入（`youtube.addstream`、`youtube.control.addVideo`）遇到 `Ignore` 不會重試，只留 Warn。
+- 「（已開台）」log 會帶出當下的 `liveBroadcastContent`，用來確認下面這條判斷。
+- 「已開台」的判斷改看 `actualEndTime` 是否為空，不再要求 `snippet.liveBroadcastContent == "live"`。開台後幾秒內 API 可能已有 `actualStartTime`，`liveBroadcastContent` 卻還沒變成 `live`，舊判斷會讓這次開台不發通知。
