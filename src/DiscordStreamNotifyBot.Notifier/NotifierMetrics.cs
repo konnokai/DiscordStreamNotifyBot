@@ -142,6 +142,10 @@ namespace DiscordStreamNotifyBot
         private readonly Counter _notificationDeliveries;
         private readonly Counter _notificationDeliveryRetries;
         private readonly Histogram _notificationDeliveryDuration;
+        private readonly Histogram _notificationBusQueueWait;
+        private readonly Counter _discordHttp429Responses;
+        private readonly Histogram _discordRateLimitRetryAfter;
+        private readonly Counter _discordBucketExhaustedResponses;
 
         public NotifierMetrics(IMetricFactory metricFactory = null)
         {
@@ -209,9 +213,39 @@ namespace DiscordStreamNotifyBot
                     LabelNames = ["platform", "event"],
                     Buckets = [0.1, 0.25, 0.5, 1, 2, 5, 10, 30]
                 });
+            _notificationBusQueueWait = metricFactory.CreateHistogram(
+                Prefix + "notification_bus_queue_wait_seconds", "通知匯流排事件從 Redis Stream entry 建立到本 shard 開始處理的等待秒數；XAUTOCLAIM 重投仍以原始 entry ID 起算。",
+                new HistogramConfiguration
+                {
+                    LabelNames = ["type"],
+                    Buckets = [0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+                });
+            _discordHttp429Responses = metricFactory.CreateCounter(
+                Prefix + "discord_http_429_responses_total", "實際收到 Discord HTTP 429 回應次數（Discord.Net 已在庫內重試，不等於發送失敗）。",
+                new CounterConfiguration { LabelNames = ["scope", "category"] });
+            _discordRateLimitRetryAfter = metricFactory.CreateHistogram(
+                Prefix + "discord_rate_limit_retry_after_seconds", "Discord HTTP 429 回應的 Retry-After 秒數。",
+                new HistogramConfiguration
+                {
+                    LabelNames = ["scope"],
+                    Buckets = [1, 2, 5, 10, 30, 60, 120]
+                });
+            _discordBucketExhaustedResponses = metricFactory.CreateCounter(
+                Prefix + "discord_bucket_exhausted_responses_total", "成功回應顯示限流桶 Remaining=0 的次數，本機預等壓力的前置訊號，非實際預等次數。",
+                new CounterConfiguration { LabelNames = ["category"] });
 
             _youtubeMemberCheckLastSuccess.WithLabels(ToLabel(YoutubeMemberCheckType.New)).Set(0);
             _youtubeMemberCheckLastSuccess.WithLabels(ToLabel(YoutubeMemberCheckType.Old)).Set(0);
+
+            // 預先建立全部有限 label 組合的零值序列，罕見的第一筆 429 才不會在 Grafana increase() 中被漏掉。
+            foreach (string scope in DiscordRateLimitObservation.Scopes)
+            {
+                _discordRateLimitRetryAfter.WithLabels(scope);
+                foreach (string category in DiscordRateLimitObservation.Categories)
+                    _discordHttp429Responses.WithLabels(scope, category);
+            }
+            foreach (string category in DiscordRateLimitObservation.Categories)
+                _discordBucketExhaustedResponses.WithLabels(category);
         }
 
         public void Start() => _notifierUp.Set(1);
@@ -306,6 +340,30 @@ namespace DiscordStreamNotifyBot
         {
             (string platform, string eventLabel) = ToLabels(eventType);
             _notificationDeliveryDuration.WithLabels(platform, eventLabel).Observe(Math.Max(0, duration.TotalSeconds));
+        }
+
+        internal void ObserveNotificationBusQueueWait(string type, TimeSpan wait)
+        {
+            _notificationBusQueueWait.WithLabels(ToBusTypeLabel(type)).Observe(Math.Max(0, wait.TotalSeconds));
+        }
+
+        /// <summary>
+        /// REST transport 包裝層的觀察結果入口：429 只由 HTTP status 判別並計數，只有有效 Retry-After 才記秒數；
+        /// 2xx 且 Remaining=0 只記桶耗盡，不與實際 429 混計。
+        /// </summary>
+        internal void RecordDiscordRateLimitObservation(DiscordRateLimitObservation observation)
+        {
+            switch (observation.Kind)
+            {
+                case DiscordRateLimitKind.Http429:
+                    _discordHttp429Responses.WithLabels(observation.Scope, observation.Category).Inc();
+                    if (observation.RetryAfterSeconds.HasValue)
+                        _discordRateLimitRetryAfter.WithLabels(observation.Scope).Observe(observation.RetryAfterSeconds.Value);
+                    break;
+                case DiscordRateLimitKind.BucketExhausted:
+                    _discordBucketExhaustedResponses.WithLabels(observation.Category).Inc();
+                    break;
+            }
         }
 
         internal static NotificationMetricEvent ToMetricEvent(YoutubeNoticeType type) => type switch

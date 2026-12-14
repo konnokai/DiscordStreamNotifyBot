@@ -793,44 +793,50 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
             // 通知設定改讀記憶體快取（§12.3），降廣播 fan-out 下的 MySQL 壓力；快取為唯讀快照
             var allNotice = _noticeCache.Get();
             List<NoticeYoutubeStreamChannel> noticeYoutubeStreamChannels = new List<NoticeYoutubeStreamChannel>();
+            // 已指定此頻道的通知設定不需依頻道類型篩選。
+            noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == streamVideo.ChannelId));
+
+            // 明確未認可的爬蟲優先於 DTO 的類型：舊訊息帶著 Holo／彩虹社也一樣，所以每個通知都查一次，不能跳過。
+            // 警告頻道（含爬蟲設定被刪除）只通知明確訂閱該頻道的人，見 YoutubeNoticePolicy。
+            bool? crawlerTrusted;
             using (var db = _dbService.GetDbContext())
             {
-                // 已指定此頻道的通知設定不需依頻道類型篩選。
-                noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == streamVideo.ChannelId));
-
-                // 明確未認可的爬蟲優先於 DTO 的類型：舊訊息帶著 Holo／彩虹社也一樣，所以每個通知都查一次，不能跳過。
-                // 警告頻道（含爬蟲設定被刪除）只通知明確訂閱該頻道的人，見 YoutubeNoticePolicy。
-                bool? crawlerTrusted = db.YoutubeChannelSpider.AsNoTracking()
+                crawlerTrusted = db.YoutubeChannelSpider.AsNoTracking()
                     .Where(x => x.ChannelId == streamVideo.ChannelId)
                     .Select(x => (bool?)x.IsTrustedChannel).FirstOrDefault();
+            }
 
-                if (YoutubeNoticePolicy.AddsTypeNotice(streamVideo.ChannelType, crawlerTrusted))
-                {
-                    noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == type));
-                }
+            if (YoutubeNoticePolicy.AddsTypeNotice(streamVideo.ChannelType, crawlerTrusted))
+            {
+                noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == type));
+            }
 
-                Log.New($"發送 YouTube 通知 ({noticeYoutubeStreamChannels.Count(x => Bot.IsServerOnThisShard(x.GuildId))} / {noticeType}): {streamVideo.ChannelTitle} - {streamVideo.VideoTitle}");
+            Log.New($"發送 YouTube 通知 ({noticeYoutubeStreamChannels.Count(x => Bot.IsServerOnThisShard(x.GuildId))} / {noticeType}): {streamVideo.ChannelTitle} - {streamVideo.VideoTitle}");
 
 #if DEBUG || DEBUG_DONTREGISTERCOMMAND
-                return;
+            return;
 #endif
 
-                var variants = new NotificationVariantCache<YoutubeNotificationVariant>(
-                    locale => BuildVariantForBus(dto, streamVideo, locale));
-                var coverBytes = new Lazy<Task<byte[]>>(
-                    () => DownloadYoutubeCoverAsync(streamVideo.VideoId),
-                    LazyThreadSafetyMode.ExecutionAndPublication);
-                var guildsById = noticeYoutubeStreamChannels
-                    .Select(item => item.GuildId)
-                    .Distinct()
-                    .Select(guildId => _client.GetGuild(guildId))
-                    .Where(guild => guild != null)
-                    .ToDictionary(guild => guild.Id);
-                Dictionary<ulong, string> localesByGuildId = await _guildLocaleService.GetManyAsync(guildsById.Values);
-                var delivery = new NotificationDelivery(_metrics, metricEvent, progress);
-                string source = $"YouTube 通知 ({streamVideo.VideoId})";
+            var variants = new NotificationVariantCache<YoutubeNotificationVariant>(
+                locale => BuildVariantForBus(dto, streamVideo, locale));
+            var coverBytes = new Lazy<Task<byte[]>>(
+                () => DownloadYoutubeCoverAsync(streamVideo.VideoId),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+            var guildsById = noticeYoutubeStreamChannels
+                .Select(item => item.GuildId)
+                .Distinct()
+                .Select(guildId => _client.GetGuild(guildId))
+                .Where(guild => guild != null)
+                .ToDictionary(guild => guild.Id);
+            Dictionary<ulong, string> localesByGuildId = await _guildLocaleService.GetManyAsync(guildsById.Values);
+            var delivery = new NotificationDelivery(_metrics, metricEvent, progress);
+            string source = $"YouTube 通知 ({streamVideo.VideoId})";
 
-                foreach (var item in noticeYoutubeStreamChannels)
+            // 同一事件跨不同頻道最多 10 組並行、同一頻道循序；匯流排 consumer 仍循序 ack（見 ParallelChannelDelivery）。
+            await ParallelChannelDelivery.RunAsync(
+                noticeYoutubeStreamChannels,
+                item => noticeType == NoticeType.NewVideo ? item.DiscordNoticeVideoChannelId : item.DiscordNoticeStreamChannelId,
+                async item =>
                 {
                     // 只有新影片會發到影片通知頻道，首播類的影片歸類在直播類型
                     // 原則上 DiscordNoticeVideoChannelId 預設會跟 DiscordNoticeStreamChannelId 一樣，不該為空
@@ -844,20 +850,21 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
 
                             // 伺服器已不存在時清除整個伺服器的設定（與下方 MissingGuild 相同的跨 shard 防護）；
                             // 其餘永久失敗清除所有指向這個送不到的目的地頻道的設定。
+                            // 並行發送不可共用 DbContext，每個目標清理時各自建立短生命週期 context。
+                            using var db = _dbService.GetDbContext();
                             if (NotificationTargetFailure.IsUnknownGuild(httpEx))
                             {
                                 if (Bot.ShouldDeleteMissingGuild(item.GuildId))
                                 {
-                                    db.NoticeYoutubeStreamChannel.RemoveRange(db.NoticeYoutubeStreamChannel.Where((x) => x.GuildId == item.GuildId));
-                                    db.SaveChanges();
+                                    // 並行清理交疊目標時以單一 DELETE 執行，避免 RemoveRange 追蹤實體後 SaveChanges 的並發衝突。
+                                    db.NoticeYoutubeStreamChannel.Where((x) => x.GuildId == item.GuildId).ExecuteDelete();
                                     _noticeCache.Invalidate();
                                 }
                             }
                             else
                             {
-                                db.NoticeYoutubeStreamChannel.RemoveRange(db.NoticeYoutubeStreamChannel.Where(
-                                    (x) => x.DiscordNoticeVideoChannelId == noticeChannelId || x.DiscordNoticeStreamChannelId == noticeChannelId));
-                                db.SaveChanges();
+                                db.NoticeYoutubeStreamChannel.Where(
+                                    (x) => x.DiscordNoticeVideoChannelId == noticeChannelId || x.DiscordNoticeStreamChannelId == noticeChannelId).ExecuteDelete();
                                 _noticeCache.Invalidate();
                             }
                         },
@@ -879,8 +886,8 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
 
                                 Log.Warn($"YouTube 通知 ({streamVideo.VideoId}) | 找不到伺服器 {item.GuildId}");
                                 attempt.Result = NotificationDeliveryResult.MissingGuild;
-                                db.NoticeYoutubeStreamChannel.RemoveRange(db.NoticeYoutubeStreamChannel.Where((x) => x.GuildId == item.GuildId));
-                                db.SaveChanges();
+                                using var db = _dbService.GetDbContext();
+                                db.NoticeYoutubeStreamChannel.Where((x) => x.GuildId == item.GuildId).ExecuteDelete();
                                 _noticeCache.Invalidate();
                                 return;
                             }
@@ -905,8 +912,11 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
                                         {
                                             Log.Warn($"YouTube 通知 ({streamVideo.VideoId}) | {item.GuildId} 無權限可建立活動，關閉此功能");
                                             // item 來自唯讀快取，不可 Attach/Update；以 ExecuteUpdate 依 PK 直接更新，避免跨 context 追蹤衝突
-                                            db.NoticeYoutubeStreamChannel.Where((x) => x.Id == item.Id)
-                                                .ExecuteUpdate((s) => s.SetProperty((p) => p.IsCreateEventForNewStream, false));
+                                            using (var db = _dbService.GetDbContext())
+                                            {
+                                                db.NoticeYoutubeStreamChannel.Where((x) => x.Id == item.Id)
+                                                    .ExecuteUpdate((s) => s.SetProperty((p) => p.IsCreateEventForNewStream, false));
+                                            }
                                             _noticeCache.Invalidate();
 
                                             try
@@ -994,8 +1004,11 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
                             {
                                 // 活動權限不足或目標已不存在：關閉此設定的建立活動並繼續發送通知，不讓事件無限重試。
                                 Log.Error(ex.Demystify(), $"YouTube 通知 ({streamVideo.VideoId}) | {item.GuildId} 建立活動被拒，關閉此設定的建立活動");
-                                db.NoticeYoutubeStreamChannel.Where((x) => x.Id == item.Id)
-                                    .ExecuteUpdate((s) => s.SetProperty((p) => p.IsCreateEventForNewStream, false));
+                                using (var db = _dbService.GetDbContext())
+                                {
+                                    db.NoticeYoutubeStreamChannel.Where((x) => x.Id == item.Id)
+                                        .ExecuteUpdate((s) => s.SetProperty((p) => p.IsCreateEventForNewStream, false));
+                                }
                                 _noticeCache.Invalidate();
                             }
                             catch (Exception ex)
@@ -1037,8 +1050,7 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
                             await delivery.SendMessageAsync(attempt, target, guild, channel, sendMessage,
                                 variant.Embed, variant.Component, $"{source} | ");
                         });
-                }
-            }
+                });
         }
 
         private static async Task<byte[]> DownloadYoutubeCoverAsync(string videoId)

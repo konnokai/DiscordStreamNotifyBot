@@ -114,6 +114,11 @@ namespace DiscordStreamNotifyBot
                 AlwaysResolveStickers = false,
                 FormatUsersInBidirectionalUnicode = false,
                 LogGatewayIntentWarnings = false,
+                // 包裝原本 transport：實際 429 由包裝層直接以 RestResponse.StatusCode 判別，Discord.Net 仍在庫內重試送出；
+                // 本機預等沒有回應抵達，不會被誤記為 429。
+                RestClientProvider = url => new ObservingRestClient(
+                    Discord.Net.Rest.DefaultRestClientProvider.Instance(url),
+                    observation => _metrics?.RecordDiscordRateLimitObservation(observation)),
             });
 
             #region 初始化Discord設定與事件

@@ -10,7 +10,7 @@ dotnet build DiscordStreamNotifyBot.sln -c Release
 
 - 修改後一律建置整個 solution，不要只建單一專案。
 - 正式行為以 `Release` 為準。
-- 本儲存庫沒有自動化測試。行為變更要實際啟動服務手動驗證。
+- Notifier 有自動化測試（`tests/DiscordStreamNotifyBot.Notifier.Tests`，涵蓋並行發送分組、checkpoint 並發安全與限流分類等純邏輯）：`dotnet test DiscordStreamNotifyBot.sln -c Release`。Discord／Redis／MySQL 整合行為仍要實際啟動服務手動驗證。
 - `Debug` 會登入 Discord，但只向 `TestSlashCommandGuildIds` 註冊指令，適合驗證指令。
 - `Debug` 的通知路徑只寫 Log、不實際發送；通知發送必須用 `Release` 驗證。
 - 回報時明確列出未驗證的部分，例如未實際觸發的平台、Redis／MySQL 整合或多 shard 情境。

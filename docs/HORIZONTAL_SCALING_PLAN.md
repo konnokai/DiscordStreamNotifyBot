@@ -212,7 +212,45 @@ loop（吃 GracefulShutdown.Token）:
 
 - **StackExchange.Redis 不支援 blocking read**（`XREADGROUP ... BLOCK` 與多工連線模型不相容）→ 一律用**短輪詢**（1–2 秒），通知延遲可忽略。不要嘗試 BLOCK，也不要為此換函式庫。
 - **at-least-once → 可能重複**：發送成功後寫 Redis 短期去重鍵 `notified:{shardId}:{videoId}:{noticeType}` EX 數分鐘，重複訊息直接 ack 略過。**去重鍵必須帶 shardId**：`bot:notify` 是廣播，每個 shard group 都會讀到同一則並各自對自己持有的伺服器發送；不分 shard 的去重鍵會讓先處理的 shard 擋掉其餘 shard 的發送。
+- **YouTube 事件內並行發送**：consumer 仍逐則循序處理與 ack（保留事件順序、checkpoint 與 XAUTOCLAIM 重播語意）；單一 YouTube 事件內，依通知目的地頻道分組、最多 10 組跨頻道並行，同頻道目標維持輸入順序循序發送。並行目標各自使用短生命週期 DbContext，checkpoint 與語系內容快取須能並發存取（見 `ParallelChannelDelivery`）。其他平台維持原循序發送。
 - **毒訊息**：同一訊息被 XAUTOCLAIM 認領超過 N 次（`delivery-count` 可得）→ log 完整 payload 後強制 ack 丟棄（等效 DLQ 的最簡版）。
+
+### 4.3.1 其他平台套用事件內並行（Twitch／TwitCasting／CHZZK）
+
+Twitch、TwitCasting、CHZZK 目前仍逐目標循序 `await`，未套用並行（YouTube 已套用，見上）。何時值得套用：先看 Grafana「通知排隊等待 p95（各 shard）」持續偏高、且單一事件目標數夠多（目標數可由 `notification_deliveries_total` 的增量對照事件數估算），代表循序發送本身就是瓶頸再套用。套用後判讀 429 要注意：跨頻道並行（每 shard 最多 10 組、shard 之間同時發送）主要推高所有 shard 共用的 global 限流壓力，先看「Discord 實際 HTTP 429 事件數」的 `scope="global"`；`category="message"` 的 route 限流不是並行造成的，要查同一頻道短時間連發。指標定義與判讀見 [PROMETHEUS_GRAFANA.md](PROMETHEUS_GRAFANA.md)。
+
+CHZZK 可直接把現有 `foreach` 迴圈換成 `ParallelChannelDelivery.RunAsync`（`src/DiscordStreamNotifyBot.Notifier/ParallelChannelDelivery.cs`，預設最多 10 組跨頻道並行、同頻道循序）：
+
+```csharp
+await ParallelChannelDelivery.RunAsync(
+    noticeGuildList,
+    item => item.DiscordChannelId,
+    async item =>
+    {
+        string sendMessage = noticeType == NoticeType.StartStream
+            ? item.StartStreamMessage
+            : item.EndStreamMessage;
+
+        await delivery.SendAsync($"{item.Id}:{item.DiscordChannelId}", item.GuildId, item.DiscordChannelId,
+            sendMessage, skipDisabledMessage: true, source);
+    });
+```
+
+套用前先處理共用狀態，順序如下：
+
+1. `removeGuildNotices`／`removeChannelNotices` 回呼各自新建短生命週期 DbContext，不可共用迴圈外的 `db`；刪除改用單一 `ExecuteDelete()` 取代 `RemoveRange(...)+SaveChanges()`（並行清理交疊目標時追蹤實體的存檔會拋並發例外），刪後照樣呼叫 `_noticeCache.Invalidate()`。例如：
+   ```csharp
+   removeGuildNotices: guildId =>
+   {
+       using var db = _dbService.GetDbContext();
+       db.NoticeChzzkStreamChannels.Where(x => x.GuildId == guildId).ExecuteDelete();
+       _noticeCache.Invalidate();
+   },
+   ```
+   `ChannelNotificationDelivery` 內既有的 shard 防護（`Bot.ShouldDeleteMissingGuild`）不要動。
+2. Twitch／TwitCasting 與 CHZZK 同型，但保留原有細節：Twitch 的訊息選擇 switch（三種 `noticeType`）、各自的 `source` 字串、`skipDisabledMessage: true`、以及 target key `$"{item.Id}:{item.DiscordChannelId}"` 都不要改（target 是 checkpoint 鍵，改了會讓重播重複發送）。
+3. 不動 consumer：事件仍逐則循序處理、全部完成才 XACK、例外留 PEL 待 XAUTOCLAIM 重播。`NotificationDeliveryProgress` 與 `NotificationVariantCache` 已能並發存取，`guildsById`／`localesByGuildId` 建好後只讀。
+4. 驗證：跑 `dotnet build DiscordStreamNotifyBot.sln -c Release` 與 `dotnet test DiscordStreamNotifyBot.sln -c Release`，再實際啟動 Notifier 手動觸發該平台通知（含一次失效頻道清理），並確認 Grafana 排隊等待與 global 429 panel 數字變化符合預期。
 
 ### 4.4 建群與 Preflight
 
