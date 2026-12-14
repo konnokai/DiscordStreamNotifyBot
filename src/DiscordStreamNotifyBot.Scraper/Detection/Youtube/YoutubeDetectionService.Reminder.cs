@@ -1,7 +1,6 @@
 using DiscordStreamNotifyBot.DataBase;
 using DiscordStreamNotifyBot.Shared.Messages;
 using Google;
-using Polly;
 using System.Collections.Concurrent;
 using Bot = DiscordStreamNotifyBot.Shared.BotState;
 using TableVideo = DiscordStreamNotifyBot.DataBase.Table.Video;
@@ -54,49 +53,102 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         /// <summary>
         /// 執行到點提醒；回傳 false 代表通知發布失敗或處理中發生例外，呼叫端可據此保留補償狀態。
         /// </summary>
-        private async Task<bool> ReminderTimerActionAsync(TableVideo streamVideo, ReminderItem owner = null)
+        /// <param name="prefetched">呼叫端剛查到的影片資料，有值就不再查一次 API。</param>
+        private async Task<bool> ReminderTimerActionAsync(TableVideo streamVideo, ReminderItem owner = null,
+            YTApiVideo prefetched = null)
         {
             using var db = _dbService.GetDbContext();
 
             try
             {
-                var (videoResult, isDeleted) = await TryGetVideoResult(streamVideo);
-                if (videoResult == null)
-                {
-                    if (isDeleted)
-                    {
-                        if (TryClaimReminderAction(streamVideo, owner))
-                            return await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.Delete).ConfigureAwait(false);
+                YTApiVideo videoResult;
+                bool isDeleted = false;
+                if (prefetched != null)
+                    videoResult = prefetched;
+                else
+                    (videoResult, isDeleted) = await TryGetVideoResult(streamVideo);
 
+                if (videoResult == null && !isDeleted)
+                {
+                    ScheduleReminderRetry(streamVideo, owner);
+                    return true;
+                }
+
+                string scheduledStartTimeRaw = videoResult?.LiveStreamingDetails?.ScheduledStartTimeRaw;
+                DateTime? actualStart = ParseApiTime(videoResult?.LiveStreamingDetails?.ActualStartTimeRaw);
+                DateTime? actualEnd = ParseApiTime(videoResult?.LiveStreamingDetails?.ActualEndTimeRaw);
+                DateTime? startTime = null;
+                if (!string.IsNullOrEmpty(scheduledStartTimeRaw))
+                {
+                    if (!DateTime.TryParse(scheduledStartTimeRaw, out var parsedStartTime))
+                    {
+                        Log.Error($"無法解析影片開始時間：{streamVideo.VideoId} / {scheduledStartTimeRaw}");
+                        ScheduleReminderRetry(streamVideo, owner);
                         return true;
                     }
 
-                    ScheduleReminderRetry(streamVideo, owner);
-                    return true;
+                    startTime = parsedStartTime;
                 }
 
-                if (!TryGetStartTime(videoResult, out DateTime startTime))
-                {
-                    Log.Error($"無法解析影片開始時間：{streamVideo.VideoId}");
-                    ScheduleReminderRetry(streamVideo, owner);
-                    return true;
-                }
+                var action = YoutubeReminderPolicy.Decide(new YoutubeReminderFacts(
+                    videoResult != null,
+                    videoResult?.LiveStreamingDetails != null,
+                    startTime,
+                    actualStart,
+                    actualEnd,
+                    streamVideo.ScheduledStartTime,
+                    DateTime.Now,
+                    IsReminderCallback: true));
 
-                if (!TryClaimReminderAction(streamVideo, owner))
-                    return true;
-
-                if (YoutubeReminderPolicy.DecideApiRecheck(startTime, DateTime.Now) ==
-                    YoutubeReminderApiAction.TreatAsStarted)
-                {
-                    return await HandleStreamStartAsync(streamVideo, videoResult, db);
-                }
-
-                return await HandleStreamTimeChangedAsync(streamVideo, videoResult, db, startTime);
+                return await ApplyReminderActionAsync(action, streamVideo, videoResult, startTime, owner, db)
+                    .ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Log.Error(ex.Demystify(), $"ReminderAction: {streamVideo.VideoId}");
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 到點提醒與批次複查共用的處置：先原子取走自己那筆提醒，再依 <see cref="YoutubeReminderAction"/> 執行。
+        /// 提醒被其他流程先取走時直接結束，不重複通知。
+        /// </summary>
+        private async Task<bool> ApplyReminderActionAsync(YoutubeReminderAction action, TableVideo streamVideo,
+            YTApiVideo videoResult, DateTime? scheduledStart, ReminderItem owner, MainDbContext db)
+        {
+            if (action == YoutubeReminderAction.KeepExisting)
+                return true;
+
+            if (!TryClaimReminderAction(streamVideo, owner))
+                return true;
+
+            switch (action)
+            {
+                case YoutubeReminderAction.PublishDelete:
+                    Log.Warn($"影片已刪除：{streamVideo.VideoId}");
+                    // 共用刪除流程：還沒落庫的暫存、已完成的 claim 與私有標記一起處理。
+                    await HandleDeletedVideoAsync(streamVideo.VideoId).ConfigureAwait(false);
+                    return true;
+
+                case YoutubeReminderAction.Ended:
+                    // 已結束不補開台通知，只把實際時間寫回去，重啟後才不會又排一次未來提醒。
+                    SaveStartedVideo(streamVideo, videoResult, db);
+                    Log.Info($"直播已結束，略過開台通知：{streamVideo.VideoId}");
+                    return true;
+
+                case YoutubeReminderAction.StartStream:
+                    // 改期至過去時，先把新的排程時間寫進後續存檔，才不會重啟後又用舊時間排提醒。
+                    if (scheduledStart is { } scheduled)
+                        streamVideo.ScheduledStartTime = scheduled;
+                    return await HandleStreamStartAsync(streamVideo, videoResult, db).ConfigureAwait(false);
+
+                case YoutubeReminderAction.PublishChange:
+                    return await HandleStreamTimeChangedAsync(streamVideo, videoResult, db, scheduledStart.Value)
+                        .ConfigureAwait(false);
+
+                default:
+                    return true;
             }
         }
 
@@ -119,14 +171,29 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             }
         }
 
-        private bool TryGetStartTime(YTApiVideo videoResult, out DateTime startTime)
+        /// <summary>
+        /// 把實際開台時間與標題寫回資料庫或暫存。提早開台、或結束後資料庫還留著未來的舊排程時間，
+        /// 不覆寫的話重啟後 <see cref="ReScheduleReminder"/> 會再排一次提醒。
+        /// </summary>
+        private void SaveStartedVideo(TableVideo streamVideo, YTApiVideo videoResult, MainDbContext db)
         {
-            startTime = default;
-            if (!string.IsNullOrEmpty(videoResult.LiveStreamingDetails?.ScheduledStartTimeRaw))
-                return DateTime.TryParse(videoResult.LiveStreamingDetails.ScheduledStartTimeRaw, out startTime);
-            if (!string.IsNullOrEmpty(videoResult.LiveStreamingDetails?.ActualStartTimeRaw))
-                return DateTime.TryParse(videoResult.LiveStreamingDetails.ActualStartTimeRaw, out startTime);
-            return false;
+            streamVideo.VideoTitle = videoResult.Snippet.Title;
+            streamVideo.ScheduledStartTime = ParseApiTime(videoResult.LiveStreamingDetails?.ActualStartTimeRaw)
+                ?? ParseApiTime(videoResult.LiveStreamingDetails?.ActualEndTimeRaw)
+                ?? streamVideo.ScheduledStartTime;
+
+            try
+            {
+                SaveStreamVideoChange(db, GetDbVideoByType(db, streamVideo), streamVideo, (x) =>
+                {
+                    x.VideoTitle = streamVideo.VideoTitle;
+                    x.ScheduledStartTime = streamVideo.ScheduledStartTime;
+                }, "開台時間");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex.Demystify(), $"({streamVideo.ChannelType}) 開台時間儲存失敗：{streamVideo.VideoId}");
+            }
         }
 
         private async Task<bool> HandleStreamStartAsync(
@@ -135,16 +202,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             MainDbContext db)
         {
             bool isRecord = false;
-            streamVideo.VideoTitle = videoResult.Snippet.Title;
-            var video = GetDbVideoByType(db, streamVideo);
-            try
-            {
-                SaveStreamVideoChange(db, video, streamVideo, (x) => x.VideoTitle = streamVideo.VideoTitle, "直播標題");
-            }
-            catch (Exception ex)
-            {
-                Log.Error(ex.Demystify(), $"({streamVideo.ChannelType}) 直播標題變更儲存失敗：{streamVideo.VideoId}");
-            }
+            SaveStartedVideo(streamVideo, videoResult, db);
 
 #if RELEASE
             try
@@ -321,29 +379,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 TableVideo.YTChannelType.Holo => db.HoloVideos.FirstOrDefault((x) => x.VideoId == streamVideo.VideoId),
                 TableVideo.YTChannelType.Nijisanji => db.NijisanjiVideos.FirstOrDefault((x) => x.VideoId == streamVideo.VideoId),
                 TableVideo.YTChannelType.Other => db.OtherVideos.FirstOrDefault((x) => x.VideoId == streamVideo.VideoId),
+                TableVideo.YTChannelType.NonApproved => db.NonApprovedVideos.FirstOrDefault((x) => x.VideoId == streamVideo.VideoId),
                 _ => null
             };
-        }
-
-        public async Task<YTApiVideo> GetVideoDurationAsync(string videoId)
-        {
-            var pBreaker = Policy<YTApiVideo>
-                .Handle<Exception>()
-                .WaitAndRetryAsync(3, (retryAttempt) =>
-                {
-                    var timeSpan = TimeSpan.FromSeconds(Math.Pow(2, retryAttempt));
-                    Log.Warn($"YouTube GetVideoDurationAsync ({videoId}) 失敗，將於 {timeSpan.TotalSeconds} 秒後重試（第 {retryAttempt} 次重試）");
-                    return timeSpan;
-                });
-
-            return await pBreaker.ExecuteAsync(async () =>
-            {
-                var video = YouTubeService.Videos.List("contentDetails");
-                video.Id = videoId;
-                var videoResult = await video.ExecuteAsync().ConfigureAwait(false);
-                if (videoResult.Items.Count == 0) return null;
-                return videoResult.Items[0];
-            });
         }
 
         public async Task<bool> GetCommentThreadsIsDisabledAsync(string videoId)
@@ -357,14 +395,23 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                 await listComment.ExecuteAsync().ConfigureAwait(false);
                 return false;
             }
-            catch (GoogleApiException apiEx) when ((apiEx.HttpStatusCode == System.Net.HttpStatusCode.Forbidden) || (apiEx.HttpStatusCode == System.Net.HttpStatusCode.BadRequest))
+            catch (GoogleApiException apiEx) when (apiEx.HttpStatusCode == System.Net.HttpStatusCode.Forbidden
+                && (apiEx.Error?.Errors?.Any((x) => x.Reason == "commentsDisabled") ?? false))
             {
+                // 明確停用留言。
+                return true;
+            }
+            catch (GoogleApiException apiEx) when (apiEx.HttpStatusCode == System.Net.HttpStatusCode.BadRequest)
+            {
+                // 會員貼文之類的內容，CommentThreads.list 會直接回 400（372dfca 起保留這個判定）。
+                // 只有 15 秒影片才會走到這裡，一般影片不受影響。
                 return true;
             }
             catch (Exception ex)
             {
-                Log.Error(ex, $"GetCommentThreadsIsDisabledAsync: {videoId} 未知錯誤");
-                return true;
+                // 逾時、額度或其他 403 都不代表留言停用，寧可當一般影片通知，也不要吃掉 15 秒的正常片。
+                Log.Error(ex.Demystify(), $"GetCommentThreadsIsDisabledAsync: {videoId} 查詢失敗，當作留言正常");
+                return false;
             }
         }
     }

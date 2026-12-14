@@ -798,10 +798,13 @@ namespace DiscordStreamNotifyBot.SharedService.Youtube
                 // 已指定此頻道的通知設定不需依頻道類型篩選。
                 noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == streamVideo.ChannelId));
 
-                // 類型檢查：其他類型頻道必須未列入爬蟲清單，或已通過認可，才能加入類型通知。
-                if (type != "other" || db.YoutubeChannelSpider.AsNoTracking()
+                // 明確未認可的爬蟲優先於 DTO 的類型：舊訊息帶著 Holo／彩虹社也一樣，所以每個通知都查一次，不能跳過。
+                // 警告頻道（含爬蟲設定被刪除）只通知明確訂閱該頻道的人，見 YoutubeNoticePolicy。
+                bool? crawlerTrusted = db.YoutubeChannelSpider.AsNoTracking()
                     .Where(x => x.ChannelId == streamVideo.ChannelId)
-                    .Select(x => (bool?)x.IsTrustedChannel).FirstOrDefault() != false)
+                    .Select(x => (bool?)x.IsTrustedChannel).FirstOrDefault();
+
+                if (YoutubeNoticePolicy.AddsTypeNotice(streamVideo.ChannelType, crawlerTrusted))
                 {
                     noticeYoutubeStreamChannels.AddRange(allNotice.Where((x) => x.YouTubeChannelId == type));
                 }

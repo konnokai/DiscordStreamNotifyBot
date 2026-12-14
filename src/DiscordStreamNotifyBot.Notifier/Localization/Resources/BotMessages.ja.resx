@@ -195,7 +195,7 @@
   <data name="Youtube.Notifications.ListEntry" xml:space="preserve"><value>{0}｜配信：{1}｜動画：{2}</value></data>
   <data name="Youtube.Notifications.ListTitle" xml:space="preserve"><value>YouTube 通知一覧</value></data>
   <data name="Youtube.Notifications.NoEndWarning" xml:space="preserve"><value>&#10;&#10;注意：このチャンネルでは現在、配信終了通知を受信できません。</value></data>
-  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;注意：このチャンネルでは現在、動画投稿通知のみ受信できます。</value></data>
+  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;注意：このチャンネルは未承認のため、明示的に登録したサーバーにのみ通知されます。</value></data>
   <data name="Youtube.Notifications.ConfigureAnyFirst" xml:space="preserve"><value>YouTube 通知が設定されていません。先に {0} で追加してください。</value></data>
   <data name="Youtube.ChannelNameMissing" xml:space="preserve"><value>__チャンネル名を取得できません__</value></data>
   <data name="Youtube.Messages.ListValue" xml:space="preserve"><value>イベント自動作成：{0}&#10;新しい待機所：{1}&#10;新着動画：{2}&#10;配信開始：{3}&#10;配信終了：{4}&#10;時刻変更：{5}&#10;配信削除：{6}</value></data>

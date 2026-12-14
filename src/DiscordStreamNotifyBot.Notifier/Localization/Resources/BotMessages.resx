@@ -195,7 +195,7 @@
   <data name="Youtube.Notifications.ListEntry" xml:space="preserve"><value>{0}｜直播通知：{1}｜影片通知：{2}</value></data>
   <data name="Youtube.Notifications.ListTitle" xml:space="preserve"><value>YouTube 通知清單</value></data>
   <data name="Youtube.Notifications.NoEndWarning" xml:space="preserve"><value>&#10;&#10;注意：此頻道目前不會收到結束直播通知。</value></data>
-  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;注意：此頻道目前只會收到影片上傳通知。</value></data>
+  <data name="Youtube.Notifications.VideoOnlyWarning" xml:space="preserve"><value>&#10;&#10;注意：此頻道目前未經認可，通知只會送給明確訂閱它的伺服器。</value></data>
   <data name="Youtube.Notifications.ConfigureAnyFirst" xml:space="preserve"><value>尚未設定 YouTube 通知。請先使用 {0} 新增直播通知。</value></data>
   <data name="Youtube.ChannelNameMissing" xml:space="preserve"><value>__找不到頻道名稱__</value></data>
   <data name="Youtube.Messages.ListValue" xml:space="preserve"><value>自動建立新活動：{0}&#10;新待機所：{1}&#10;新影片：{2}&#10;開始直播：{3}&#10;結束直播：{4}&#10;變更直播時間：{5}&#10;刪除直播：{6}</value></data>

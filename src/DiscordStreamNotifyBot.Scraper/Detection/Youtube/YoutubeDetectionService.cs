@@ -27,10 +27,25 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         public YouTubeService YouTubeService => _apiService.YouTubeService;
 
         private static readonly TimeSpan NewStreamClaimTtl = TimeSpan.FromHours(24);
+
+        /// <summary>
+        /// 輪詢節流的期限。排程與 Atom 最多每 15 分鐘跑一次，30 分鐘足以少查幾輪；
+        /// 再長會延後沒有 WebSub 的頻道發現開台的時間。
+        /// </summary>
+        private static readonly TimeSpan PollThrottleTtl = TimeSpan.FromMinutes(30);
+
+        /// <summary>只有聊天室的影片從第一次看到起算 30 分鐘，期滿做最後一次確認。</summary>
+        private static readonly TimeSpan ChatOnlyWindowDuration = TimeSpan.FromMinutes(30);
+
+        /// <summary>超過一天沒再出現在排程、Atom 或事件裡才清掉；持續出現的影片不會重開窗口。</summary>
+        private static readonly TimeSpan ChatOnlyIdleRetention = TimeSpan.FromHours(24);
+
         private static readonly TimeSpan[] WebSubRetryDelays = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10)];
         private static ConcurrentDictionary<string, TableVideo> addNewStreamVideo = new();
 
         private readonly YoutubeVideoClaimCache _newStreamClaims = new(TimeProvider.System, NewStreamClaimTtl);
+        private readonly YoutubePollThrottle _pollThrottle = new(TimeProvider.System, PollThrottleTtl);
+        private readonly YoutubeChatOnlyWindow _chatOnlyWindow = new(TimeProvider.System, ChatOnlyWindowDuration, ChatOnlyIdleRetention);
 
         private bool isFirstHolo = true, isFirst2434 = true, isFirstOther = true;
 
@@ -236,9 +251,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                 try
                 {
-                    var streamVideo = SharedExtensions.GetStreamVideoByVideoId(videoId);
-                    if (streamVideo != null)
-                        await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.Delete).ConfigureAwait(false);
+                    // 先捕捉當下的提醒，再按 owner 移除；之後新建的提醒不受影響。
+                    Reminders.TryGetValue(videoId, out var owner);
+                    await HandleDeletedVideoAsync(videoId, owner);
                 }
                 catch (Exception ex)
                 {
@@ -331,39 +346,66 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                 try
                 {
+                    // 期滿後才到的 WebSub 是新事件：保留自己的 1、3、10 重試；期限前就在跑的重試則不得跨過期限。
+                    bool lateWebSub = _chatOnlyWindow.IsExpired(youtubePubSubNotification.VideoId);
+
                     // 剛建立的待機室可能要等到開台才會再送 WebSub，所以失敗時隔幾分鐘自己重查。
                     // 每一輪重新取 claim、等待時不佔著：開台那次的 WebSub 要能馬上處理，手動加入的影片也會在下一輪被判成已知。
                     for (int attempt = 0; ; attempt++)
                     {
-                        // 與 Atom fallback 共用同一組 claim 與同一個處置入口，兩邊不會各自查 API 後重複通知（計畫 §5.6、§9.4）。
-                        using (var claims = _newStreamClaims.CreateBatch())
+                        if (attempt > 0 && !lateWebSub && _chatOnlyWindow.IsExpired(youtubePubSubNotification.VideoId))
                         {
-                            if (ClaimUnknownVideo(youtubePubSubNotification.VideoId, claims) != UnknownVideoClaim.Claimed)
-                            {
-                                if (attempt == 0)
-                                    Log.Info($"{channel} - （已知或處理中） {youtubePubSubNotification.ChannelId}：{youtubePubSubNotification.VideoId}");
-                                break;
-                            }
+                            Log.Info($"{channel} - 已超過聊天室確認期限，停止重查：{youtubePubSubNotification.VideoId}");
+                            break;
+                        }
 
-                            try
+                        try
+                        {
+                            // 與 Atom fallback 共用同一組 claim 與同一個處置入口，兩邊不會各自查 API 後重複通知（計畫 §5.6、§9.4）。
+                            // claim 查詢會讀資料庫，放在這裡才會跟查詢、發布一樣被重試。
+                            using (var claims = _newStreamClaims.CreateBatch())
                             {
-                                if (await ProcessDiscoveredVideoAsync(
-                                        youtubePubSubNotification.VideoId,
-                                        youtubePubSubNotification.ChannelId,
-                                        youtubePubSubNotification.Title,
-                                        youtubePubSubNotification.Published).ConfigureAwait(false))
+                                // 已知影片只查一次：暫存優先，其次資料庫。一般已知影片不必再查第二次。
+                                TableVideo known = GetKnownVideo(youtubePubSubNotification.VideoId);
+                                if (known != null)
+                                {
+                                    if (attempt == 0)
+                                        Log.Info($"{channel} - （已知） {youtubePubSubNotification.ChannelId}：{youtubePubSubNotification.VideoId}");
+
+                                    // 已標記私有的待機室可能重新公開；只有已驗證的 WebSub 會重新確認。
+                                    await TryReconfirmPrivateVideoAsync(known).ConfigureAwait(false);
+                                    break;
+                                }
+
+                                if (!claims.TryClaim(youtubePubSubNotification.VideoId))
+                                {
+                                    if (attempt == 0)
+                                        Log.Info($"{channel} - （處理中） {youtubePubSubNotification.ChannelId}：{youtubePubSubNotification.VideoId}");
+                                    break;
+                                }
+
+                                DiscoveredVideoResult result = await ProcessDiscoveredVideoAsync(
+                                    youtubePubSubNotification.VideoId).ConfigureAwait(false);
+                                if (result.Completed)
                                 {
                                     claims.Complete(youtubePubSubNotification.VideoId);
                                     if (attempt > 0)
                                         Log.Info($"{channel} - 第 {attempt} 次重查完成：{youtubePubSubNotification.VideoId}");
                                     break;
                                 }
+
+                                // 期滿後的新事件只要確認仍是聊天室就停，不再為它重試；其他失敗照原本 1、3、10 重查。
+                                if (lateWebSub && result.ChatOnly)
+                                {
+                                    Log.Info($"{channel} - 期滿後仍是聊天室，停止重查：{youtubePubSubNotification.VideoId}");
+                                    break;
+                                }
                             }
-                            catch (Exception ex) when (ex is not OperationCanceledException || !GracefulShutdown.Token.IsCancellationRequested)
-                            {
-                                // API 或 DB 短暫異常也照樣重查，不要讓這部影片直接放棄
-                                Log.Error(ex.Demystify(), $"PubSub-CreateOrUpdate: {youtubePubSubNotification.VideoId}（第 {attempt} 次重查）");
-                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !GracefulShutdown.Token.IsCancellationRequested)
+                        {
+                            // API 或 DB 短暫異常也照樣重查，不要讓這部影片直接放棄
+                            Log.Error(ex.Demystify(), $"PubSub-CreateOrUpdate: {youtubePubSubNotification.VideoId}（第 {attempt} 次重查）");
                         }
 
                         if (attempt >= WebSubRetryDelays.Length)
@@ -392,9 +434,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
 
                     Log.Info($"{channel} - {youtubePubSubNotification.VideoId}");
 
-                    var streamVideo = SharedExtensions.GetStreamVideoByVideoId(youtubePubSubNotification.VideoId);
-                    if (streamVideo != null)
-                        await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.Delete).ConfigureAwait(false);
+                    // 先捕捉當下的提醒，再按 owner 移除；之後新建的提醒不受影響。
+                    Reminders.TryGetValue(youtubePubSubNotification.VideoId, out var owner);
+                    await HandleDeletedVideoAsync(youtubePubSubNotification.VideoId, owner);
                 }
                 catch (Exception ex)
                 {
@@ -493,10 +535,14 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
             }
             PeriodicRunner.RunAsync("YT-other", TimeSpan.FromSeconds(20), TimeSpan.FromMinutes(5), OtherScheduleAsync, token);
             PeriodicRunner.RunAsync("YT-checkSchedule", TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(15), CheckScheduleTime, token);
+            // 聊天室窗口期滿後只確認一次；獨立輪詢，不依賴之後有沒有事件。
+            PeriodicRunner.RunAsync("YT-chatOnlyFinal", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), CheckChatOnlyWindowsAsync, token);
             PeriodicRunner.RunAsync("YT-saveDb", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3), () =>
             {
                 SaveDateBase();
                 _newStreamClaims.RemoveExpired();
+                _pollThrottle.RemoveExpired();
+                _chatOnlyWindow.RemoveIdle();
                 return Task.CompletedTask;
             }, token);
 
@@ -634,6 +680,9 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
                             ChannelType = TableVideo.YTChannelType.Other
                         };
 
+                        // 錄影工具回報的影片可能還沒落庫，分類要跟偵測端一致，警告頻道才不會被放進類型廣播。
+                        streamVideo.ChannelType = GetChannelType(streamVideo.ChannelId);
+
                         if (!addNewStreamVideo.TryAdd(streamVideo.VideoId, streamVideo))
                             return;
                     }
@@ -668,6 +717,48 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         {
             Log.Warn($"找不到影片，發布刪除事件：{videoId}");
             await Bot.RedisSub.PublishAsync(new RedisChannel("youtube.deletestream", RedisChannel.PatternMode.Literal), videoId);
+        }
+
+        /// <summary>
+        /// 影片或待機室被刪除的共同處理：清掉還沒落庫的暫存與當下的提醒，避免之後對已刪除的影片發出開台通知。
+        /// 已落庫的影片標成私有，重啟後不再排提醒；只釋放已完成的 claim，處理中的不動。
+        /// 已驗證的 WebSub 之後可以透過 <see cref="TryReconfirmPrivateVideoAsync"/> 重新確認。
+        /// </summary>
+        /// <param name="owner">
+        /// 外部刪除入口當下捕捉到的提醒；只有這一筆會被移除，不會動到之後新建的提醒。
+        /// 已由 <see cref="ApplyReminderActionAsync"/> 取走提醒的路徑傳 null，避免二次移除。
+        /// </param>
+        private async Task HandleDeletedVideoAsync(string videoId, ReminderItem owner = null)
+        {
+            TableVideo streamVideo = null;
+            if (addNewStreamVideo.TryGetValue(videoId, out var pending)
+                && addNewStreamVideo.TryRemove(new KeyValuePair<string, TableVideo>(videoId, pending)))
+            {
+                streamVideo = pending;
+            }
+
+            if (owner != null)
+                RemoveReminder(videoId, owner.StreamVideo, owner);
+
+            _newStreamClaims.ReleaseCompleted(videoId);
+            _chatOnlyWindow.Remove(videoId);
+
+            if (streamVideo == null)
+            {
+                streamVideo = SharedExtensions.GetStreamVideoByVideoId(videoId);
+                if (streamVideo == null)
+                {
+                    Log.Info($"刪除事件查無影片，略過：{videoId}");
+                    return;
+                }
+
+                streamVideo.IsPrivate = true;
+                using var db = _dbService.GetDbContext();
+                if (!db.UpdateAndSave(streamVideo))
+                    Log.Warn($"刪除事件無法標記私有：{streamVideo.VideoId}");
+            }
+
+            await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.Delete).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -766,7 +857,7 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         /// 會被下一個排程當成「處理中」，讓 Atom 的 validator 整整一天無法前進（每輪重抓完整 feed）。
         /// </para>
         /// <para>
-        /// WebSub 與 Atom 都必須經過這裡，才會收斂到同一條去重路徑（計畫 §5.6、§9.4）。
+        /// Atom 與排程爬蟲都經過這裡；WebSub 另外先取得一次已知資料，才能順便判斷私有影片要不要重新確認。
         /// </para>
         /// </summary>
         private UnknownVideoClaim ClaimUnknownVideo(string videoId, YoutubeVideoClaimCache.Batch claims)
@@ -781,89 +872,123 @@ namespace DiscordStreamNotifyBot.Scraper.Detection.Youtube
         private static bool IsKnownVideo(string videoId)
             => addNewStreamVideo.ContainsKey(videoId) || SharedExtensions.HasStreamVideoByVideoId(videoId);
 
-        private bool TryClaimUnknownVideo(string videoId, YoutubeVideoClaimCache.Batch claims)
-            => ClaimUnknownVideo(videoId, claims) == UnknownVideoClaim.Claimed;
-
-        /// <summary>
-        /// WebSub 與 Atom 共用的影片處置入口（計畫 §5.6）：先判斷頻道是否已認可
-        /// （錄影頻道／2434／trusted crawler），已認可走既有分類 <see cref="AddOtherDataAsync"/>，
-        /// 否則走非認可影片（偽裝貼文判定＋<c>NonApproved</c>）流程。
-        /// </summary>
-        /// <param name="prefetched">呼叫端已取得的 API 資料；Atom 批次查詢後直接沿用，避免重複查詢。</param>
-        /// <returns>false 代表尚未成功處理，呼叫端必須釋放 claim 並保留補償狀態。</returns>
-        private async Task<bool> ProcessDiscoveredVideoAsync(
-            string videoId, string channelId, string title, DateTime published, YTApiVideo prefetched = null)
+        private bool TryClaimUnknownVideo(string videoId, YoutubeVideoClaimCache.Batch claims,
+            TableVideo.YTChannelType sourceType = TableVideo.YTChannelType.Other)
         {
-            bool isApprovedChannel;
-            using (var db = _dbService.GetDbContext())
-            {
-                isApprovedChannel = db.RecordYoutubeChannel.AsNoTracking().Any((x) => x.YoutubeChannelId == channelId) // 錄影頻道一律允許
-                    || db.NijisanjiVideos.AsNoTracking().Any((x) => x.ChannelId == channelId) // 可能是 2434 的頻道，允許
-                    || (db.YoutubeChannelSpider.AsNoTracking().FirstOrDefault((x) => x.ChannelId == channelId)?.IsTrustedChannel ?? false);
-            }
+            if (_pollThrottle.ShouldSkip(videoId))
+                return false;
 
-            if (isApprovedChannel)
+            if (_chatOnlyWindow.GetPollingAction(videoId) != ChatOnlyPollingAction.None)
             {
-                YTApiVideo item = prefetched ?? await GetVideoAsync(videoId).ConfigureAwait(false);
-                if (item == null)
-                {
-                    Log.Warn($"找不到影片：{videoId}");
-                    return false;
-                }
-
-                try
-                {
-                    return await AddOtherDataAsync(item).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Log.Error(ex.Demystify(), $"ProcessDiscoveredVideo: {videoId}");
-                    return false;
-                }
-            }
-
-            var videoContent = await GetVideoDurationAsync(videoId).ConfigureAwait(false);
-            string duration = videoContent?.ContentDetails?.Duration;
-            if (duration == null)
-            {
-                // API 沒回傳就不建立假資料；claim 由呼叫端釋放，之後可重試（計畫 §9.4）。
-                Log.Warn($"取得影片長度失敗，暫不建立非認可影片：{videoId}");
+                // 影片還在排程裡：只更新最後看到時間與來源分類，不做任何查詢。
+                _chatOnlyWindow.Touch(videoId, sourceType);
                 return false;
             }
 
-            if (duration == "PT15S" && await GetCommentThreadsIsDisabledAsync(videoId).ConfigureAwait(false))
-            {
-                Log.Error($"（新偽裝貼文） | {GetNonApprovedChannelTitle(channelId)} ({videoId})");
-                return true;
-            }
-
-            var streamVideo = new DataBase.Table.Video()
-            {
-                ChannelId = channelId,
-                ChannelTitle = GetNonApprovedChannelTitle(channelId),
-                VideoId = videoId,
-                VideoTitle = title,
-                ScheduledStartTime = published,
-                ChannelType = DataBase.Table.Video.YTChannelType.NonApproved
-            };
-
-            Log.New($"（非已認可的新影片） | {published} | {streamVideo.ChannelTitle} - {streamVideo.VideoTitle} ({videoId})");
-
-            if (!addNewStreamVideo.TryAdd(videoId, streamVideo) || published <= DateTime.Now.AddDays(-2))
-                return true;
-
-            if (await PublishYoutubeNotificationAsync(streamVideo, YoutubeNoticeType.NewVideo).ConfigureAwait(false))
-                return true;
-
-            addNewStreamVideo.TryRemove(videoId, out _);
-            return false;
+            return ClaimUnknownVideo(videoId, claims) == UnknownVideoClaim.Claimed;
         }
 
-        private string GetNonApprovedChannelTitle(string channelId)
+        /// <summary>取得已知影片：暫存優先，其次資料庫；找不到回傳 null。</summary>
+        private static TableVideo GetKnownVideo(string videoId)
+            => addNewStreamVideo.TryGetValue(videoId, out var pending)
+                ? pending
+                : SharedExtensions.GetStreamVideoByVideoId(videoId);
+
+        /// <summary>
+        /// 已標記私有的影片重新出現在已驗證的 WebSub：重新確認一次，排程還在就恢復提醒，已開台就照開台處理。
+        /// 已結束、沒有開台證據或不是直播的影片維持私有，不補發歷史通知。一般已知影片直接跳過。
+        /// 警告頻道一樣可以恢復，恢復後的通知仍然只給明確訂閱者。
+        /// </summary>
+        private async Task TryReconfirmPrivateVideoAsync(TableVideo known)
         {
+            if (!known.IsPrivate)
+                return;
+
+            // 兩則 WebSub 同時到達時只讓一則確認：先清掉前一輪完成的 claim，再取短期 claim。
+            // 處理中的 claim 不動。
+            _newStreamClaims.ReleaseCompleted(known.VideoId);
+            using var claims = _newStreamClaims.CreateBatch();
+            if (!claims.TryClaim(known.VideoId))
+                return;
+
+            // 取得 claim 後再看一次狀態，另一則可能已經確認完成或又被標回私有。
+            TableVideo current = SharedExtensions.GetStreamVideoByVideoId(known.VideoId);
+            if (current is not { IsPrivate: true })
+                return;
+
+            YTApiVideo item = await GetVideoAsync(known.VideoId).ConfigureAwait(false);
+            if (item?.LiveStreamingDetails == null)
+                return;
+
+            var decision = await ClassifyApiVideoAsync(item).ConfigureAwait(false);
+            if (decision.Action is not (YoutubeApiVideoAction.Scheduled or YoutubeApiVideoAction.Started))
+                return;
+
+            // 已結束的直播不補歷史開台通知。
+            if (decision.Action == YoutubeApiVideoAction.Started && !IsStillLive(item))
+                return;
+
+            DateTime startTime = decision.EventTime.Value;
+            if (decision.Action == YoutubeApiVideoAction.Scheduled && startTime <= DateTime.Now)
+                return;
+
             using var db = _dbService.GetDbContext();
-            return db.GetNonApprovedChannelTitleByChannelId(channelId);
+            TableVideo persisted = GetDbVideoByType(db, current);
+            if (persisted == null)
+                return;
+
+            persisted.IsPrivate = false;
+            persisted.ChannelTitle = item.Snippet.ChannelTitle;
+            persisted.VideoTitle = item.Snippet.Title;
+            persisted.ScheduledStartTime = startTime;
+            db.UpdateAndSave(persisted);
+
+            Log.Info($"影片重新公開，恢復排程：{persisted.ChannelType} / {persisted.VideoId} / {startTime:O}");
+
+            if (decision.Action == YoutubeApiVideoAction.Started)
+                await HandleStreamStartAsync(persisted, item, db).ConfigureAwait(false);
+            else
+                StartReminder(persisted, persisted.ChannelType);
         }
+
+        /// <summary>
+        /// WebSub 與 Atom 共用的影片處置入口（計畫 §5.6）：警告頻道與已認可頻道都走
+        /// <see cref="AddOtherDataAsync"/>，只有存進哪一張表不同，通知分類、隱私與提醒沒有第二套邏輯。
+        /// 看不到 API 資料時回傳未完成，不建立假資料，claim 由呼叫端釋放後再重試。
+        /// </summary>
+        /// <param name="prefetched">呼叫端已取得的 API 資料；Atom 批次查詢後直接沿用，避免重複查詢。</param>
+        /// <param name="sourceType">來源本身的類型；聊天室最後確認要沿用第一次看到的 Holo／彩虹社分類。</param>
+        private async Task<DiscoveredVideoResult> ProcessDiscoveredVideoAsync(string videoId, YTApiVideo prefetched = null,
+            TableVideo.YTChannelType sourceType = TableVideo.YTChannelType.Other)
+        {
+            try
+            {
+                // WebSub 每個未知 ID 查一次 videos.list（snippet,contentDetails,liveStreamingDetails），
+                // 分類、偽裝貼文與開台提醒都用這一份資料。
+                YTApiVideo item = prefetched ?? await GetVideoAsync(videoId).ConfigureAwait(false);
+                if (item == null)
+                {
+                    Log.Warn($"找不到影片，稍後重試：{videoId}");
+                    return new DiscoveredVideoResult(false, false);
+                }
+
+                // WebSub 與 Atom 是即時事件，不受首次掃描的抑制影響。
+                YoutubeApiVideoAction action = YoutubeApiVideoAction.Ignore;
+                bool completed = await AddOtherDataAsync(item, notifyOnFirstScan: true, sourceType: sourceType,
+                    onClassified: (classified) => action = classified).ConfigureAwait(false);
+
+                // 只有聊天室是「查到了、但還不能處理」：期滿後的新 WebSub 不用為此再重試。
+                return new DiscoveredVideoResult(completed, action == YoutubeApiVideoAction.ActiveChatOnly);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex.Demystify(), $"ProcessDiscoveredVideo: {videoId}");
+                return new DiscoveredVideoResult(false, false);
+            }
+        }
+
+        /// <summary>未知影片的處理結果。<c>ChatOnly</c> 代表這次已確認仍是只有聊天室，不是暫時失敗。</summary>
+        private readonly record struct DiscoveredVideoResult(bool Completed, bool ChatOnly);
 
         private bool CanRecord(DataBase.Table.Video streamVideo)
         {

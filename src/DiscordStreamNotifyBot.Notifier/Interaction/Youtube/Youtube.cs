@@ -55,6 +55,37 @@ namespace DiscordStreamNotifyBot.Interaction.Youtube
             return null;
         }
 
+        /// <summary>
+        /// 這個直播頻道會不會被當成警告頻道（通知只給明確訂閱者）。與偵測端共用
+        /// <see cref="YoutubeChannelTypePolicy"/>：明確未認可的爬蟲優先，錄影不算認可。
+        /// </summary>
+        private static bool IsWarningChannel(MainDbContext db, string channelId)
+        {
+            bool? crawlerTrusted = db.YoutubeChannelSpider.AsNoTracking()
+                .Where((x) => x.ChannelId == channelId)
+                .Select((x) => (bool?)x.IsTrustedChannel)
+                .FirstOrDefault();
+
+            if (crawlerTrusted == false)
+                return true;
+
+            DataBase.Table.Video.YTChannelType? ownedType = db.YoutubeChannelOwnedType.AsNoTracking()
+                .Where((x) => x.ChannelId == channelId)
+                .Select((x) => (DataBase.Table.Video.YTChannelType?)x.ChannelType)
+                .FirstOrDefault();
+
+            DataBase.Table.Video.YTChannelType? historicalType = ownedType is null
+                ? db.HoloVideos.AsNoTracking().Any((x) => x.ChannelId == channelId)
+                    ? DataBase.Table.Video.YTChannelType.Holo
+                    : db.NijisanjiVideos.AsNoTracking().Any((x) => x.ChannelId == channelId)
+                        ? DataBase.Table.Video.YTChannelType.Nijisanji
+                        : null
+                : null;
+
+            return YoutubeChannelTypePolicy.Resolve(crawlerTrusted, DataBase.Table.Video.YTChannelType.Other, ownedType, historicalType)
+                == DataBase.Table.Video.YTChannelType.NonApproved;
+        }
+
         [RequireContext(ContextType.Guild)]
         [RequireUserPermission(GuildPermission.ManageMessages)]
         [DefaultMemberPermissions(GuildPermission.ManageMessages)]
@@ -632,11 +663,9 @@ namespace DiscordStreamNotifyBot.Interaction.Youtube
                     {
                         result += BotLocalizer.Get("Youtube.Notifications.NoEndWarning", locale);
                     }
-                    // 與偵測端的認可判定一致（錄影頻道、2434 或已認可的爬蟲頻道）；未認可頻道只會走影片上傳通知
-                    else if (channelId != "holo" && channelId != "2434" && channelId != "other" &&
-                        !(db.RecordYoutubeChannel.AsNoTracking().Any((x) => x.YoutubeChannelId == channelId) ||
-                          db.NijisanjiVideos.AsNoTracking().Any((x) => x.ChannelId == channelId) ||
-                          (db.YoutubeChannelSpider.AsNoTracking().FirstOrDefault((x) => x.ChannelId == channelId)?.IsTrustedChannel ?? false)))
+                    // 與偵測端共用同一條分類規則（YoutubeChannelTypePolicy）：明確未認可優先，錄影不算認可。
+                    // 警告頻道的通知只會送給明確訂閱它的伺服器。
+                    else if (channelId != "holo" && channelId != "2434" && channelId != "other" && IsWarningChannel(db, channelId))
                     {
                         result += BotLocalizer.Get("Youtube.Notifications.VideoOnlyWarning", locale);
                     }

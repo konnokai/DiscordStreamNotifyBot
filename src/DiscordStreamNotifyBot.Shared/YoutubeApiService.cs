@@ -224,7 +224,8 @@ namespace DiscordStreamNotifyBot.Shared
 
             return await pBreaker.ExecuteAsync(async () =>
             {
-                var video = YouTubeService.Videos.List("snippet,liveStreamingDetails");
+                // 一次帶回 contentDetails：判斷偽裝貼文要用長度，不必再查第二次。
+                var video = YouTubeService.Videos.List("snippet,contentDetails,liveStreamingDetails");
                 video.Id = videoId;
                 var videoResult = await video.ExecuteAsync().ConfigureAwait(false);
                 if (videoResult.Items.Count == 0) return null;
@@ -246,7 +247,8 @@ namespace DiscordStreamNotifyBot.Shared
 
             return await pBreaker.ExecuteAsync(async () =>
             {
-                var video = YouTubeService.Videos.List("snippet,liveStreamingDetails");
+                // 與 GetVideoAsync 相同：長度一起取回，呼叫端不必再逐部補查。
+                var video = YouTubeService.Videos.List("snippet,contentDetails,liveStreamingDetails");
                 video.Id = string.Join(',', videoIds);
                 var videoResult = await video.ExecuteAsync(cancellationToken).ConfigureAwait(false);
                 if (videoResult.Items.Count == 0) return null;

@@ -377,12 +377,7 @@ Backend 必須：
 - 跨頻道收集後再次依 video ID 去重。
 - 每 50 個 ID 呼叫既有 `GetVideosAsync`。
 - API 沒回傳的 ID 不建立假資料，並讓 claim 可在後續輪次重試。
-- API 回傳後逐筆呼叫 `AddOtherDataAsync`，沿用既有：
-  - 一般新影片通知。
-  - 排定直播通知與 reminder。
-  - 已開台處理。
-  - 15 秒且停用留言的偽裝貼文判定。
-  - `addNewStreamVideo` 與 DB 去重。
+- API 回傳後逐筆呼叫 `ProcessDiscoveredVideoAsync` → `AddOtherDataAsync`：警告頻道與已認可頻道共用同一條分類與通知流程（一般新影片通知、排定直播通知與 reminder、已開台處理、15 秒且停用留言的偽裝貼文判定、`addNewStreamVideo` 與 DB 去重），差別只在警告頻道存進 `NonApprovedVideos`（見 §21.1）。
 - WebSub 與 Atom 的競態由同一 `TryClaimUnknownVideo`／`addNewStreamVideo` 路徑收斂，不另建第二個通知 dedup key。
 
 ### 9.5 已知限制
@@ -688,7 +683,7 @@ git diff --check                                     # 無輸出（僅既有 LF/
 
 ### 18.1 第二輪審查後的追加修正
 
-- **WebSub 與 Atom 共用影片處置入口**：新增 `ProcessDiscoveredVideoAsync`，兩邊都先判斷頻道是否已認可（錄影頻道／2434／trusted crawler）再決定走 `AddOtherDataAsync` 或非認可影片流程（偽裝貼文判定＋`NonApproved`）。原先 Atom 直接呼叫 `AddOtherDataAsync`，會讓非認可頻道的影片落到 `OtherVideos` 而非 `NonApprovedVideos`。
+- **WebSub 與 Atom 共用影片處置入口**：新增 `ProcessDiscoveredVideoAsync`，兩邊都走同一條 `AddOtherDataAsync`，再由 `YoutubeChannelTypePolicy` 決定存進 `OtherVideos` 或 `NonApprovedVideos`（見 §21.1）。原先 Atom 直接呼叫 `AddOtherDataAsync`，會讓非認可頻道的影片落到 `OtherVideos` 而非 `NonApprovedVideos`。
 - **claim 判斷順序**：`ClaimUnknownVideo` 改為先判斷影片是否已知（`addNewStreamVideo`／DB）再搶 claim。已完成的 claim 會留在快取 24 小時，先搶 claim 會讓 Atom 把剛處理過的影片當成「處理中」，validator 整整一天無法前進、每 5 分鐘重抓完整 feed。
 - **claim 只在處理成功時完成**：WebSub 訂閱者、Atom 與 OtherSchedule 都改為 `ProcessDiscoveredVideoAsync`／`AddOtherDataAsync` 回傳 true 才 `claims.Complete`，失敗則交給 batch 釋放以便下輪重試。
 - 新增測試：`YoutubeVideoClaimCacheTests.CompletedClaimStillBlocksLaterBatchesUntilTtl`（記錄「已完成 claim 仍在快取」這個必須先判斷已知的原因）。
@@ -734,3 +729,84 @@ WebSub 在影片建立後幾秒內就會送件。這時 YouTube API 回傳的直
 - 手動加入（`youtube.addstream`、`youtube.control.addVideo`）遇到 `Ignore` 不會重試，只留 Warn。
 - 「（已開台）」log 會帶出當下的 `liveBroadcastContent`，用來確認下面這條判斷。
 - 「已開台」的判斷改看 `actualEndTime` 是否為空，不再要求 `snippet.liveBroadcastContent == "live"`。開台後幾秒內 API 可能已有 `actualStartTime`，`liveBroadcastContent` 卻還沒變成 `live`，舊判斷會讓這次開台不發通知。
+- `snippet.liveBroadcastContent` 已經是 `upcoming` 或 `live`、卻還沒帶 `liveStreamingDetails` 時也當成資料不完整（`Ignore`），不寫入已知；稍後的 WebSub 或下一輪排程會再查一次。修正前這種待機室會被當成一般影片寫入，之後的排程與開台都被「已知」擋掉。
+- 15 秒短片的留言查詢：API 明確回 `commentsDisabled` 或 HTTP 400（會員貼文之類的內容，372dfca 起保留這個判定）才算停用。逾時、額度或其他 403 一律當留言正常，寧可發一般影片通知，也不要讓 15 秒的正常片消失。
+
+## 21. 通知流程簡化與實證修正（2026-12-14）
+
+這一輪把 `Scraper/Detection/Youtube` 收回到接近 2026-07-10 的流程（對照 e17f5f0 與 3580e34 之間的演進），只保留必要的狀態：Redis Streams、claim、reminder owner 防重與終止事件去重都沒有動，Redis channel、DTO 與通知契約也沒變。
+
+### 21.1 警告頻道與已認可頻道共用 `AddOtherDataAsync`
+
+- WebSub 與 Atom 的未知影片都交給 `ProcessDiscoveredVideoAsync`，內部只有一條路：`videos.list(snippet,contentDetails,liveStreamingDetails)` 取資料後呼叫 `AddOtherDataAsync`。警告頻道不再有「只用 payload、不查 API」的分支。
+- WebSub 每個未知 ID 查一次 `videos.list`；Atom 每 50 筆批次查詢一次，查到的資料由 `prefetched` 直接沿用，不再重查。
+- 長度跟著 `snippet` 一起取回，`ClassifyApiVideoAsync` 不再另外呼叫一次 `videos.list(contentDetails)`。只有長度是 `PT15S` 時才查一次 `commentThreads.list` 確認留言停用，兩項都成立才算偽裝貼文；警告頻道同樣適用。
+- 存哪一張表由 `YoutubeChannelTypePolicy` 決定：明確未認可的爬蟲優先於錄影、Holo、彩虹社與類型對照；沒有爬蟲時，只有兩大箱的官方來源（排程、既有影片、類型對照）算正常頻道，其餘（含只有錄影）一律 `NonApproved`。Holo 與彩虹社排程、WebSub、Atom 與錄影回報都走同一個方法，不會有入口把警告頻道寫進類型表。
+- 擁有類型（type 對照）有值時只看它，不再拿歷史影片覆蓋；連 `Other` 也一樣。只有沒有擁有類型時才查歷史 Holo／彩虹社，所以「已認可＋Other」仍是 Other、「沒有爬蟲＋Other」仍是警告頻道。
+- Holo 排程也走 `AddOtherDataAsync`：批次查詢改成 `snippet,contentDetails,liveStreamingDetails`，偽裝貼文判定與 WebSub 一致，沒有多一次 `videos.list`；首次掃描的抑制改用 `isFirstScan`（傳 `isFirstHolo`），發布失敗不再完成 claim。
+- `GetChannelType` 先查爬蟲認可（1 次），只有需要時才補查擁有類型與歷史影片；錄影清單不再參與分類，也少了一次查詢。
+- 查不到 API 資料時回傳 false，不建立假資料；`Ignore`（待機室還沒有時間欄位）同樣不完成 claim，claim 由呼叫端釋放後重試，後續的 WebSub 不會被吃掉。
+- 保留：claim 與 `addNewStreamVideo` 去重、發布時間超過兩天不通知、發布失敗時移除暫存並回傳 false 讓呼叫端重試。
+- 前一版（同一輪稍早）曾讓警告頻道完全不查 API，代價是沒有 `contentDetails` 就失去偽裝貼文過濾，payload 的 `published` 也不是排程時間。這一版取消該分支，只多花一次 `videos.list`（一次 1 單位，與批次查詢同價）。
+
+### 21.2 到點提醒與批次複查
+
+到點提醒與 `CheckScheduleTime` 共用 `YoutubeReminderPolicy.Decide` 與同一個處置流程，批次查到的資料直接沿用，不再重複查 API：
+
+- **已結束**：把實際開台／關台時間寫回資料庫或暫存，移除提醒，不補發開台通知。
+- **已開台（含提早開台）**：直接走錄影委派或開台通知，不再比對排程時間，也不要求 `liveBroadcastContent == "live"`。
+- **沒有排程時間、也沒有開台證據**：批次保留原提醒，不提前發開台通知。到點提醒改用已知排程當 fallback，但只限 API 有回傳 `liveStreamingDetails` 的影片；這條規則在 `YoutubeReminderPolicy` 內，批次複查永遠不套用，一般影片的發布時間不會變成開台。
+- **排程沒變且還沒到點**：保留原提醒。到點（預定開台前一分鐘）就發開台通知。批次只在預定前一分鐘之後才接手，不會提早。
+- **改期到未來**：發布時間變更通知並重排提醒；超過 14 天也先把新時間寫回資料庫，等每日的 `ReScheduleReminder` 日後補排。
+- **改期到過去但沒有開台證據**：不直接移除，跟到點提醒走同一條路（直接用批次資料判斷），避免永久漏掉。
+- 實際開台或已結束時會把 `ScheduledStartTime` 覆寫成實際時間。重啟後 `ReScheduleReminder` 才不會又拿舊的未來排程時間排一次提醒。
+- `ReScheduleReminder` 也排 `NonApprovedVideos`，重啟後警告頻道的待機室照樣會提醒。條件只挑未來時間，一般影片的發布時間都在過去，不會被排成開台提醒；真的到點時由 `CheckScheduleTime` 用批次 `videos.list` 確認，不會對歷史影片逐部查 API。
+- 錄影頻道先送 `youtube.record`，開台通知由錄影工具送；沒有送出錄影委派（沒有訂閱者或錄影關閉）時才直接發開台通知。錄影與認可獨立：警告頻道照樣可以錄影，通知對象不受錄影影響。
+
+### 21.3 輪詢節流與聊天室窗口
+
+「排程已過超過十分鐘仍是 upcoming」與「只有聊天室」的影片不再寫入已知，才不會擋掉之後真正的 WebSub；代價是每輪輪詢都會重查，所以加了只給輪詢用的節流：
+
+- `YoutubePollThrottle` 只處理「排程已過超過十分鐘仍是 upcoming」：以 videoId 記錄期限，預設 30 分鐘。API 失敗、資料不完整與其他未知影片不套用。
+- **只有聊天室**由 `YoutubeChatOnlyWindow` 處理：從第一次看到起算固定 30 分鐘，後續的排程、Atom 或 WebSub 事件都不會延長或重開窗口。
+  - 窗口內排程（Holo、OtherSchedule）與 Atom 跳過這個 ID，不查 API。Holo 排程遇到窗口內的 ID 會順便把來源補成 Holo，之後最後確認拿到直播時沿用這個分類。
+  - 期滿由 `YT-chatOnlyFinal`（每分鐘）做一次最後確認，不依賴之後有沒有事件。拿到排程或開台時間就走正常流程，並沿用第一次看到時的來源分類（Holo、彩虹社或 Other）；仍是聊天室、資料不完整、查無影片或查詢失敗就停止主動輪詢，之後只等新的 WebSub。同一筆窗口只會確認一次；取得 claim 後才標記，斷線或 claim 忙時下一輪還能再確認。
+  - 影片正常分類後就移除窗口，並取回保存的兩大箱來源；WebSub 喚醒即使資料庫還沒有這部影片的歷史，也能用 Holo／彩虹社分類通知。最後確認查無影片時保留窗口，之後若又出現也不會重開再查。
+  - 只清掉超過一天沒再出現在排程、Atom 或事件裡的窗口；持續出現的影片只更新最後看到時間，不會重查，也不會重開窗口。
+  - 窗口只存在記憶體，重啟後清空；重啟後第一次看到會重新起算 30 分鐘。
+- 期滿後才到的 WebSub 是新事件：第 0 次一律查，API／DB 暫時失敗、查無或資料不完整仍照原本 1、3、10 重試；任一次確認仍是聊天室就停止重試，窗口維持原期限，不會延長或重開。
+- 期限前就在跑的 WebSub 延遲重試不得跨過期限再打 API，避免聊天室繼續消耗配額。
+- 彩虹社排程有自己的 `StartAt`，是有效排程，不套用上述兩種節流；Holo 與 OtherSchedule 沒有外部排程時間，才需要跳過。
+- Atom 對窗口內的 ID 保留 validator（期限到會再處理）；已停止的 ID 不再列為 failed，validator 才能前進，不會每輪重抓整份 feed。這條路只重抓 feed，不增加 YouTube Data API 請求。
+- 期限訂在 30 分鐘：排程與 Atom 最多 15 分鐘跑一次，再長會延後沒有 WebSub 的頻道發現開台。
+
+### 21.4 刪除、私有標記與重新確認
+
+`youtube.deletestream`、`youtube.pubsub.Deleted` 與到點查無影片共用 `HandleDeletedVideoAsync`：
+
+- 外部刪除入口先捕捉當下的 `ReminderItem`，再按這個 owner 移除；只有這一筆會被取消，不會動到之後新建的提醒。到點與批次已經用 owner 取走提醒的路徑不會二次移除。
+- 只移除讀到的暫存物件（比對 instance），不會蓋掉同一部影片較新的資料。
+- 只釋放已完成處理的 claim（`ReleaseCompleted`），處理中的 claim 留給原流程。
+- 已寫入資料庫的影片標成 `IsPrivate`，重啟後 `ReScheduleReminder` 不會再排提醒；一般爬蟲與 Atom 也把它當成已知，不會對舊的私有影片無限重抓。
+- 已驗證的 WebSub 是唯一會重新確認私有影片的來源：排程還在就清除私有並恢復提醒；已開台就照開台處理。已結束或沒有開台證據的影片維持私有，不補發歷史通知。警告頻道一樣可以恢復，`GetDbVideoByType` 也支援 `NonApprovedVideos`，恢復後的通知仍然只給明確訂閱者。
+- 同時到達的兩則 WebSub 只會有一則做確認（確認前後各檢查一次私有狀態，中間用短期 claim 互斥），不會重複送錄影委派。
+
+### 21.5 順手修
+
+- WebSub 訂閱者的 claim 查詢會讀資料庫，移進 1、3、10 分鐘的重試範圍。
+- `OtherScheduleAsync` 的執行旗標改用 finally 歸零。
+- `SaveDateBase` 確定 `SaveChanges` 成功後才移除暫存，而且只移除這次寫入的那幾筆。
+
+### 21.6 通知對象
+
+- `SendStreamMessageAsync` 先加入明確訂閱該頻道的通知設定；警告頻道（`NonApproved`）到此為止，不加類型通知。
+- 明確未認可的爬蟲優先於 DTO 的類型：佇列裡的舊通知帶著 Holo／彩虹社時，照樣不加類型廣播。因此每個通知都查一次 `YoutubeChannelSpider`，不因為 DTO 的類型看起來正常就跳過查詢。
+- 通知設定的提示（`Youtube.Notifications.VideoOnlyWarning`）改用同一條 `YoutubeChannelTypePolicy` 判斷，所以錄影不再讓未認可的頻道看起來像正常頻道。
+- 類型通知的加入條件抽成 `YoutubeNoticePolicy.AddsTypeNotice`：Holo 與彩虹社照舊（沒有爬蟲設定也廣播），其他類型必須有已認可的爬蟲；警告頻道與未知值一律不加。舊資料留下的 `Other`（例如只登記過錄影）因此不會被公開廣播。
+- 錄影工具回報（`youtube.startstream` → `PublishByVideoIdAsync`）在資料庫查不到影片時，原本固定把 `ChannelType` 給 `Other`，警告頻道會因此被放進「其他」類型通知；現在改用與偵測端相同的 `GetChannelType`。
+- 通知設定、Redis channel 與 DTO 欄位都沒有改。
+
+### 21.7 未驗證
+
+- 本儲存庫沒有自動化測試。這次只做了 policy、claim 快取、輪詢節流、聊天室窗口與通知對象判定的離線 self-check。
+- 沒有連 MySQL／Redis 或正式站實跑：WebSub 實際送件、私有影片重新確認、重啟恢復提醒、錄影委派與 Discord 發送都未驗證。
