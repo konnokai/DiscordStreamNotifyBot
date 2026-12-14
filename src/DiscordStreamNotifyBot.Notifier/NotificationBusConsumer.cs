@@ -61,6 +61,7 @@ namespace DiscordStreamNotifyBot
                 {
                     var entries = await NotificationBus.ReadNewAsync(db, shardId, _options.BatchSize);
 
+                    // 匯流排事件維持循序處理與 ack 順序；並行只發生在單一 YouTube 事件內跨頻道發送。
                     foreach (var entry in entries)
                         await ProcessEntryAsync(db, shardId, entry);
 
@@ -111,6 +112,17 @@ namespace DiscordStreamNotifyBot
                     return;
                 }
 
+                // entry ID 前段是建立時間（毫秒），由此量本 shard 等待處理的時間；重投仍以原始 ID 起算。
+                // 監控量測失敗不得阻斷事件處理，量測結果有問題就略過本次觀察。
+                try
+                {
+                    if (GetQueueWait(entry.Id.ToString(), DateTimeOffset.UtcNow) is { } queueWait)
+                        _metrics?.ObserveNotificationBusQueueWait(type, queueWait);
+                }
+                catch (Exception)
+                {
+                }
+
                 metricType = type;
 
                 var dedupKey = NotificationDedupPolicy.TryGetKey(shardId, type, payload);
@@ -149,6 +161,28 @@ namespace DiscordStreamNotifyBot
                 // 不 ack：留在 PEL，交由 XAUTOCLAIM 於逾時後補救重投
                 Log.Error(ex.Demystify(), $"[NotificationBus] 處理訊息失敗（不 ack，留待 XAUTOCLAIM）: {entry.Id}");
             }
+        }
+
+        /// <summary>Redis Stream entry ID 格式為「建立時間毫秒-序號」；無法解析或超出 DateTimeOffset 範圍回 null（略過觀察），未來時間戳夾至 0。</summary>
+        internal static TimeSpan? GetQueueWait(string entryId, DateTimeOffset now)
+        {
+            if (string.IsNullOrEmpty(entryId))
+                return null;
+            int separatorIndex = entryId.IndexOf('-');
+            string timestampPart = separatorIndex >= 0 ? entryId[..separatorIndex] : entryId;
+            if (!long.TryParse(timestampPart, out long createdAtMilliseconds))
+                return null;
+            DateTimeOffset createdAt;
+            try
+            {
+                createdAt = DateTimeOffset.FromUnixTimeMilliseconds(createdAtMilliseconds);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return null;
+            }
+            var wait = now - createdAt;
+            return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
         }
 
         /// <summary>ACK 與 checkpoint 清除必須原子完成，避免 ACK 失敗卻先丟失成功目標的記錄。</summary>

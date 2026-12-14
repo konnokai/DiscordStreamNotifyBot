@@ -136,9 +136,17 @@ Scraper label 只接受固定 enum 映射，不包含 Twitch user ID、Discord u
 | `discord_stream_notify_notification_bus_messages_total{type,result}` | Redis Streams 訊息的 invalid、deduplicated、dispatched、dispatch_failed 結果 |
 | `discord_stream_notify_notification_deliveries_total{platform,event,result}` | YouTube、Twitch、TwitCasting 對本 shard 目的地的最終發送結果 |
 | `discord_stream_notify_notification_delivery_retries_total{platform,event}` | Discord timeout 或 5xx 觸發的通知重試次數 |
-| `discord_stream_notify_notification_delivery_duration_seconds{platform,event}` | 單一通知目的地的發送耗時 histogram |
+| `discord_stream_notify_notification_delivery_duration_seconds{platform,event}` | 單一通知目的地的發送耗時 histogram，含 Discord.Net 本機排隊預等時間 |
+| `discord_stream_notify_notification_bus_queue_wait_seconds{type}` | 通知事件從 Redis Stream entry 建立（entry ID 時間戳）到本 shard 開始處理的等待秒數 histogram；XAUTOCLAIM 重投仍以原始 entry ID 起算，會包含 PEL 等待時間 |
+| `discord_stream_notify_discord_http_429_responses_total{scope,category}` | 實際收到 Discord HTTP 429 回應次數；`scope` 為 `global`／`route`，`category` 為 `message`／`crosspost`／`scheduled_event`／`other`。Discord.Net 已在庫內重試送出，不等於發送失敗 |
+| `discord_stream_notify_discord_rate_limit_retry_after_seconds{scope}` | Discord HTTP 429 回應中能解析為非負數值的 Retry-After 秒數 histogram；無標頭或無法解析時只計數不記秒 |
+| `discord_stream_notify_discord_bucket_exhausted_responses_total{category}` | 成功回應顯示限流桶 `Remaining=0` 的次數，是本機預等壓力增加的前置訊號；Discord.Net 3.20.1 公開 API 未提供預等事件，此值不等於實際預等次數 |
 
 Notifier 不會把非本 shard 的 guild 當成 delivery skip 計數，避免每個通知因 shard 數量被重複放大。`notification_bus_messages_total` 則是每個 shard consumer group 的處理嘗試，同一則訊息會由每個 shard 各計一次，重投也會再次計數；Grafana 會保留 `instance` 維度避免誤認為唯一訊息數。所有 label 只使用固定 platform、event、result、tier、operation 或 reason；不包含 guild、channel、broadcaster、影片、直播或使用者 ID。
+
+通知匯流排 consumer 仍逐則循序處理事件並於全部目標完成後才 XACK；單一 YouTube 事件內依目的地頻道分組，最多 10 組跨頻道並行、同頻道循序（其他平台維持循序）。`notification_bus_queue_wait_seconds` 由 Stream entry ID 的建立時間戳推導，因此看的是「事件進入 stream 到本 shard 開始處理」的總等待（含前一事件尚未處理完的占用）。
+
+Discord 限流紀錄透過 DiscordSocketConfig 的 `RestClientProvider` 包裝原本 transport（見 `ObservingRestClient`）：所有要求與回應皆原樣轉交，不讀 body。實際 HTTP 429 只以 `RestResponse.StatusCode` 判別，不以 `Retry-After` 推斷（503 等回應也可能帶 `Retry-After`，429 也可能缺少或非整數）；429 僅以 status 計數，只有能解析為非負數值的 `Retry-After` 才另記秒數。只有 2xx 成功回應且 `X-RateLimit-Remaining=0` 才記桶耗盡。全域與否以 `X-RateLimit-Global`／`X-RateLimit-Scope` 標頭判別為 `scope="global"`，其餘為 `route`。Discord.Net 收到 429 後會在庫內重試送出，故 429 計數上升不代表通知失敗，須與發送結果一起看。真實 429 另寫節流的 `Log.Warn`（`[DiscordRateLimit] 實際 HTTP 429 scope=... category=...`）：每個 scope/category 首筆立即輸出，1 分鐘內同組合不重複。`scope`/`category` 皆為固定字串，不含 endpoint、bucket、ID 或 secret。指標的全部有限 label 組合在啟動時預先初始化為零，第一筆罕見 429 不會在 Grafana `increase()` 中漏掉。觀測失敗只略過本次記錄，不影響回應與發送；佇列等待時間超出 DateTimeOffset 範圍或無法解析時同樣只略過觀察，不阻斷事件處理。
 
 ## Grafana
 
@@ -148,7 +156,7 @@ Notifier 不會把非本 shard 的 guild 當成 delivery skip 計數，避免每
 4. 在 **Google Cloud Project ID** 填入使用 YouTube API 的目標 Project ID；Google Cloud Monitoring 資料來源與目標專案皆為必填。
 5. 依部署環境選擇 Coordinator、Scraper、Backend、Notifier 的 job / instance，必要時再選 Consumer Group。
 
-Dashboard 預設每 30 秒更新、顯示最近 6 小時，涵蓋叢集與 Redis Streams、OAuth/token、YouTube 會員驗證、Twitch 訂閱驗證、三平台通知、Twitch spider/EventSub、Webhook、cleanup、YouTube WebSub 健康檢查與四個角色的程序資源使用量。
+Dashboard 預設每 30 秒更新、顯示最近 6 小時，涵蓋叢集與 Redis Streams、OAuth/token、YouTube 會員驗證、Twitch 訂閱驗證、三平台通知、通知排隊等待與 Discord 限流（「YouTube 通知並行與 Discord 限流」區塊，依 `instance` 分 shard）、Twitch spider/EventSub、Webhook、cleanup、YouTube WebSub 健康檢查與四個角色的程序資源使用量。
 
 ### YouTube 官方每日配額
 
@@ -201,6 +209,8 @@ jq -e 'any(.__inputs[]; .name == "GCP_PROJECT_ID" and .type == "constant" and .v
 | 會限驗證 `quota_exceeded` 增加 | 檢查 YouTube API 配額、探測影片與驗證排程；不要把 quota error 當成非會員 |
 | 通知 `dispatch_failed` 增加 | 檢查 Notifier log、Redis PEL/XAUTOCLAIM、Discord 授權與服務連線 |
 | 通知成功率下降 | 依 `result` 檢查遺失頻道／權限、Discord 5xx、timeout 或 bot token 授權失效 |
+| Discord 實際 429 增加 | 以 log 的 `[DiscordRateLimit]` 節流警告或「Discord 實際 HTTP 429 事件數」的 `scope`/`category` 與 Retry-After panel 確認。跨頻道並行（每 shard 最多 10 組、且各 shard 同時發送）主要推高所有 shard 共用的 global 限流壓力，先看 `scope="global"`；`category="message"` 的 route 限流不是跨頻道並行造成的，要查同一頻道短時間連發的次數。429 本身由 Discord.Net 庫內重試送出，先確認發送成功率是否同步下降 |
+| 通知排隊等待 p95 上升 | 依 `instance` 看是哪個 shard 的事件處理跟不上；再對照該時間窗的事件目標數與發送耗時，區分是單一事件太久還是事件持續湧入。此值由 Redis entry 時間戳與 Notifier 本機時間相減，兩端時鐘偏差會直接影響讀值，異常突升時先確認雙方主機的 NTP 同步 |
 | Process CPU／Working Set 出現 Prometheus、node_exporter 或 cAdvisor target | 確認角色變數不是自訂 `.*`，並保留 dashboard 中以服務專屬指標做 `and on(job,instance)` 的限制 |
 
-所有比例 panel 都以低基數的 `provider`、`result`、`type`、`mode`、`status`、`reason`、`check_type`、`operation`、`platform`、`event` 聚合。新增指標時不得使用任何使用者、guild、channel、video、stream、broadcaster 或 subscription 識別碼作為 label。
+所有比例 panel 都以低基數的 `provider`、`result`、`type`、`mode`、`status`、`reason`、`check_type`、`operation`、`platform`、`event`、`scope`、`category` 聚合。新增指標時不得使用任何使用者、guild、channel、video、stream、broadcaster 或 subscription 識別碼作為 label。

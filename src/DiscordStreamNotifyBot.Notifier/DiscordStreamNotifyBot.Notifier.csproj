@@ -52,6 +52,10 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="DiscordStreamNotifyBot.Notifier.Tests" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<Using Include="Discord" />
 		<Using Include="Discord.WebSocket" />
 		<Using Include="Google.Apis.YouTube.v3.Data" />

@@ -32,20 +32,16 @@ namespace DiscordStreamNotifyBot.SharedService
 
     /// <summary>
     /// 同一事件內依語系共用的通知內容。沿用 Lazy 語意：建立失敗時，同語系的後續目標會重拋同一個例外。
+    /// 同一事件會跨頻道並行取用，故以 ConcurrentDictionary 保存每語系的 Lazy，確保只建立一次。
     /// </summary>
     internal sealed class NotificationVariantCache<TVariant>(Func<string, TVariant> build)
     {
-        private readonly Dictionary<string, Lazy<TVariant>> _variants = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<TVariant>> _variants =
+            new(StringComparer.Ordinal);
 
         public TVariant Get(string locale)
-        {
-            if (!_variants.TryGetValue(locale, out var variant))
-            {
-                variant = new Lazy<TVariant>(() => build(locale), LazyThreadSafetyMode.ExecutionAndPublication);
-                _variants.Add(locale, variant);
-            }
-            return variant.Value;
-        }
+            => _variants.GetOrAdd(locale, static (key, build) =>
+                new Lazy<TVariant>(() => build(key), LazyThreadSafetyMode.ExecutionAndPublication), build).Value;
     }
 
     /// <summary>

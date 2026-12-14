@@ -1153,6 +1153,96 @@
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 127 },
+      "id": 111,
+      "panels": [],
+      "title": "YouTube 通知並行與 Discord 限流",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Redis Stream entry 建立到本 shard 開始處理的等待時間 p95，依 Notifier instance 與事件 type 分組；XAUTOCLAIM 重投仍以原始 entry ID 起算，包含 PEL 等待時間。",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "fillOpacity": 12, "lineWidth": 2, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" } },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 128 },
+      "id": 112,
+      "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "editorMode": "code", "expr": "histogram_quantile(0.95, sum by (le, instance, type) (rate(discord_stream_notify_notification_bus_queue_wait_seconds_bucket{job=~\"$notifier_job\", instance=~\"$notifier_instance\"}[$__rate_interval])))", "legendFormat": "{{instance}} / {{type}}", "range": true, "refId": "A" }
+      ],
+      "title": "通知排隊等待 p95（各 shard）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "包裝 REST transport 後直接以 HTTP status 判別的實際 429 回應事件數（含 Discord.Net 庫內自動重試），不等於發送失敗；scope=global 為全域限流，route 為單一路由桶。各組合啟動時已預初始化為零，第一筆不會漏記。",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "fillOpacity": 12, "lineWidth": 2, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" } },
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 128 },
+      "id": 113,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "editorMode": "code", "expr": "sum by (instance, scope, category) (increase(discord_stream_notify_discord_http_429_responses_total{job=~\"$notifier_job\", instance=~\"$notifier_instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} / {{scope}} / {{category}}", "range": true, "refId": "A" }
+      ],
+      "title": "Discord 實際 HTTP 429 事件數",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "實際 HTTP 429 回應中能解析為非負數值的 Retry-After 秒數 p95，依 Notifier instance 與 scope 分組；無有效標頭的 429 只計數、不記秒。",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "fillOpacity": 12, "lineWidth": 2, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" } },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 128 },
+      "id": 114,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "editorMode": "code", "expr": "histogram_quantile(0.95, sum by (le, instance, scope) (rate(discord_stream_notify_discord_rate_limit_retry_after_seconds_bucket{job=~\"$notifier_job\", instance=~\"$notifier_instance\"}[$__rate_interval])))", "legendFormat": "{{instance}} / {{scope}}", "range": true, "refId": "A" }
+      ],
+      "title": "Discord 429 Retry-After p95",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "僅 2xx 且 Remaining=0 的回應事件數，表示桶已耗盡、後續請求會在 Discord.Net 本機排隊預等。3.20.1 公開 API 未提供預等事件，此面板不代表實際預等次數；預等耗時含在「通知發送 p95 耗時」。",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "fillOpacity": 12, "lineWidth": 2, "showPoints": "never", "spanNulls": false, "stacking": { "group": "A", "mode": "none" } },
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 136 },
+      "id": 115,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "editorMode": "code", "expr": "sum by (instance, category) (increase(discord_stream_notify_discord_bucket_exhausted_responses_total{job=~\"$notifier_job\", instance=~\"$notifier_instance\"}[$__rate_interval]))", "legendFormat": "{{instance}} / {{category}}", "range": true, "refId": "A" }
+      ],
+      "title": "Discord 限流桶耗盡回應（本機預等前置訊號）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 144 },
       "id": 109,
       "panels": [],
       "title": "CHZZK 偵測",
@@ -1165,7 +1255,7 @@
         "defaults": { "decimals": 0, "noValue": "0", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }, "unit": "short" },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 128 },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 145 },
       "id": 51,
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto", "wideLayout": true },
       "targets": [
@@ -1186,7 +1276,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 6, "y": 128 },
+      "gridPos": { "h": 8, "w": 12, "x": 6, "y": 145 },
       "id": 52,
       "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -1207,7 +1297,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 128 },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 145 },
       "id": 53,
       "options": { "colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto", "wideLayout": true },
       "targets": [
@@ -1218,7 +1308,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 136 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 153 },
       "id": 110,
       "panels": [],
       "title": "YouTube WebSub 健康檢查",
@@ -1237,7 +1327,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 137 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 154 },
       "id": 55,
       "options": { "displayMode": "gradient", "minVizHeight": 10, "minVizWidth": 0, "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true, "valueMode": "color" },
       "targets": [
@@ -1257,7 +1347,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 6, "x": 8, "y": 137 },
+      "gridPos": { "h": 8, "w": 6, "x": 8, "y": 154 },
       "id": 56,
       "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto", "wideLayout": true },
       "targets": [
@@ -1280,7 +1370,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 4, "x": 14, "y": 137 },
+      "gridPos": { "h": 8, "w": 4, "x": 14, "y": 154 },
       "id": 57,
       "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "value", "wideLayout": true },
       "targets": [
@@ -1301,7 +1391,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 137 },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 154 },
       "id": 58,
       "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "value_and_name", "wideLayout": true },
       "targets": [
@@ -1313,7 +1403,7 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 145 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 162 },
       "id": 105,
       "panels": [],
       "title": "程序資源",
@@ -1330,7 +1420,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 146 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 163 },
       "id": 27,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
@@ -1353,7 +1443,7 @@
         },
         "overrides": []
       },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 146 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 163 },
       "id": 28,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
